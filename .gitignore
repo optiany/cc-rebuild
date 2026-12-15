@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+
+# Environment & Secrets
+.env
+.env.local
+
+# Runtime state directories
+.memory/
+.tasks/
+.worktrees/
+.mailboxes/
+.transcripts/
+.task_outputs/
+.workflows/
+.scheduled_tasks.json
+.scheduled_tasks.json.tmp
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/

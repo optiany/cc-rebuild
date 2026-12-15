@@ -1,0 +1,4 @@
+# Optional dependencies - cc-rebuild works with Python 3.11+ stdlib out of the box!
+# Install these for richer YAML frontmatter parsing and .env loading.
+python-dotenv>=1.0.0
+pyyaml>=6.0
