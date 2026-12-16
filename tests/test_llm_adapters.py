@@ -1,5 +1,5 @@
 """Tests for the decoupled LLM protocol layer and all 5 provider adapters
-(ant, oai, deepseek, agy headless, codex headless) + factory + HTTP errors.
+(anthropic, openai, deepseek, agy headless, codex headless) + factory + HTTP errors.
 """
 
 from __future__ import annotations
@@ -7,7 +7,9 @@ from __future__ import annotations
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+from cc_rebuild.config import RuntimeConfig
 from cc_rebuild.llm import (
     AgyHeadlessProvider,
     AnthropicProvider,
@@ -43,15 +45,15 @@ SAMPLE_TOOL = ToolDefinition(
 
 class TestLLMProviderAdapters(unittest.TestCase):
     def test_http_error_classification(self) -> None:
-        self.assertIsInstance(classify_http_error(401, "bad key", "ant"), ProviderAuthError)
-        self.assertIsInstance(classify_http_error(429, "slow down", "oai"), RateLimitError)
-        self.assertIsInstance(classify_http_error(529, "overloaded", "ant"), OverloadedError)
+        self.assertIsInstance(classify_http_error(401, "bad key", "anthropic"), ProviderAuthError)
+        self.assertIsInstance(classify_http_error(429, "slow down", "openai"), RateLimitError)
+        self.assertIsInstance(classify_http_error(529, "overloaded", "anthropic"), OverloadedError)
         self.assertIsInstance(
-            classify_http_error(400, "prompt is too long: 210000 tokens", "ant"),
+            classify_http_error(400, "prompt is too long: 210000 tokens", "anthropic"),
             PromptTooLongError,
         )
         self.assertIsInstance(
-            classify_http_error(400, "context_length_exceeded", "oai"),
+            classify_http_error(400, "context_length_exceeded", "openai"),
             PromptTooLongError,
         )
 
@@ -63,7 +65,7 @@ class TestLLMProviderAdapters(unittest.TestCase):
             captured["headers"] = headers
             captured["payload"] = payload
             return {
-                "model": "claude-sonnet-4-6",
+                "model": "claude-opus-5-5",
                 "stop_reason": "tool_use",
                 "content": [
                     {"type": "text", "text": "Reading README."},
@@ -83,7 +85,7 @@ class TestLLMProviderAdapters(unittest.TestCase):
             transport=fake_transport,
         )
         req = LLMRequest(
-            model="claude-sonnet-4-6",
+            model="claude-opus-5-5",
             system="You are helpful.",
             messages=[Message.user("Check README")],
             tools=[SAMPLE_TOOL],
@@ -109,7 +111,7 @@ class TestLLMProviderAdapters(unittest.TestCase):
             captured["headers"] = headers
             captured["payload"] = payload
             return {
-                "model": "gpt-4.1",
+                "model": "gpt-6.3-astra",
                 "choices": [
                     {
                         "finish_reason": "tool_calls",
@@ -151,7 +153,7 @@ class TestLLMProviderAdapters(unittest.TestCase):
         ]
         resp = provider.complete(
             LLMRequest(
-                model="gpt-4.1",
+                model="gpt-6.3-astra",
                 system="Sys prompt",
                 messages=messages,
                 tools=[SAMPLE_TOOL],
@@ -169,14 +171,14 @@ class TestLLMProviderAdapters(unittest.TestCase):
         self.assertEqual(resp.tool_uses[0].input, {"path": "a.py"})
         self.assertEqual(resp.usage.total_tokens, 100)
 
-    def test_deepseek_reasoner_preserves_current_turn_reasoning_only(self) -> None:
+    def test_deepseek_preserves_all_reasoning_with_tools(self) -> None:
         captured: dict = {}
 
         def fake_transport(url, headers, payload, *, provider, timeout):
             captured["url"] = url
             captured["payload"] = payload
             return {
-                "model": "deepseek-reasoner",
+                "model": "deepseek-v4-pro",
                 "choices": [
                     {
                         "finish_reason": "stop",
@@ -203,18 +205,17 @@ class TestLLMProviderAdapters(unittest.TestCase):
         ]
         resp = provider.complete(
             LLMRequest(
-                model="deepseek-reasoner",
+                model="deepseek-v4-pro",
                 messages=messages,
                 tools=[SAMPLE_TOOL],
                 temperature=0.7,
             )
         )
-        self.assertEqual(captured["url"], "https://api.deepseek.com/v1/chat/completions")
+        self.assertEqual(captured["url"], "https://api.deepseek.com/chat/completions")
         # Temperature must be stripped for strict reasoner models
         self.assertNotIn("temperature", captured["payload"])
         wire_msgs = captured["payload"]["messages"]
-        # Turn 1 assistant reasoning dropped; active tool-call turn reasoning kept
-        self.assertNotIn("reasoning_content", wire_msgs[1])
+        self.assertEqual(wire_msgs[1]["reasoning_content"], "old thought")
         self.assertEqual(wire_msgs[3].get("reasoning_content"), "active thought")
         self.assertEqual(resp.reasoning_content, "step-by-step thought")
         self.assertEqual(resp.text, "Done.")
@@ -251,7 +252,7 @@ class TestLLMProviderAdapters(unittest.TestCase):
         )
         resp = emulated.complete(
             LLMRequest(
-                model="gemini-pro",
+                model="gemini-4-neon-medium",
                 system="Sys",
                 messages=[Message.user("Read pyproject")],
                 tools=[SAMPLE_TOOL],
@@ -324,7 +325,7 @@ class TestLLMProviderAdapters(unittest.TestCase):
         )
         resp = provider.complete(
             LLMRequest(
-                model="gpt-5-codex",
+                model="gpt-6.3-astra",
                 system="Coding agent",
                 messages=[Message.user("Check README")],
                 tools=[SAMPLE_TOOL],
@@ -342,10 +343,19 @@ class TestLLMProviderAdapters(unittest.TestCase):
         self.assertEqual(resp.tool_uses[0].input, {"path": "README.md"})
         self.assertEqual(resp.usage.total_tokens, 190)
 
+    @patch.dict("os.environ", clear=True)
+    def test_default_provider(self) -> None:
+        for config in (RuntimeConfig(Path.cwd()), RuntimeConfig.from_env(load_env=False)):
+            self.assertEqual(config.provider, "deepseek")
+            self.assertEqual(config.model, "deepseek-flash")
+            provider = create_provider(config.provider)
+            self.assertIsInstance(provider, DeepSeekProvider)
+            self.assertEqual(provider.protocol, "openai")
+
     def test_factory_aliases(self) -> None:
-        self.assertIsInstance(create_provider("ant", env={}), AnthropicProvider)
+        for name in ("anthropic", "openai"):
+            self.assertEqual(create_provider(name, env={}).name, name)
         self.assertIsInstance(create_provider("anthropic", env={}), AnthropicProvider)
-        self.assertIsInstance(create_provider("oai", env={}), OpenAIProvider)
         self.assertIsInstance(create_provider("openai", env={}), OpenAIProvider)
         self.assertIsInstance(create_provider("deepseek", env={}), DeepSeekProvider)
         self.assertIsInstance(create_provider("ds", env={}), DeepSeekProvider)

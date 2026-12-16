@@ -7,9 +7,9 @@
    - `Workflow` 工具成为主工具池的一等公民（共 27 个内置工具 + 动态 MCP 工具）；
    - `/goal` 目标闸门直接挂在主循环的返回边界，并与后台任务状态联动（有后台命令在跑时自动 `defer`）。
 3. **彻底解耦 LLM 协议层**：引入协议无关的内部中间表示（Canonical IR），**零强制 SDK 依赖**（纯 Python 3.11+ 标准库即可跑通），统一适配 5 种后端 + 离线 Mock：
-   - `ant`（Anthropic Messages API）
-   - `oai`（OpenAI Chat Completions API 及兼容网关）
-   - `deepseek`（DeepSeek Chat & Reasoner，支持 `reasoning_content` 保留与双协议切换）
+   - `anthropic`（Anthropic Messages API）
+   - `openai`（OpenAI Chat Completions API 及兼容网关）
+   - `deepseek`（DeepSeek Flash & Pro，支持 `reasoning_content` 保留与双协议切换）
    - `agy`（Antigravity CLI 无头模式 `agy -p`，支持 `emulated` / `native` 双模式）
    - `codex`（OpenAI Codex CLI 无头模式 `codex exec`，支持 `emulated` / `native` 双模式）
    - `mock`（离线确定性测试与演示）
@@ -33,7 +33,7 @@
 │                                                          ─▶ 动态工具池 (tools/pool.py) │
 │                                                                                        │
 │  [解耦 LLM 协议层 (cc_rebuild/llm/)]                                                   │
-│    LLMRequest(Canonical IR) ──▶ [ant | oai | deepseek | agy-headless | codex-headless] │
+│    LLMRequest(Canonical IR) ──▶ [anthropic | openai | deepseek | agy | codex | mock]   │
 │                             ◀── LLMResponse(TextBlock / ToolUseBlock / Usage)          │
 │    外层容错恢复 (recovery.py): 429 退避 / 529 降级切换 / max_tokens 续写 / 应急压缩     │
 │                                                                                        │
@@ -92,15 +92,29 @@ python3 -m cc_rebuild providers
 
 ### 2. 使用不同 Provider 启动
 
+默认使用 `deepseek` 和 OpenAI 兼容协议（`DEEPSEEK_PROTOCOL=openai`）。在 `.env` 中设置 `DEEPSEEK_API_KEY` 后，直接运行 `python3 -m cc_rebuild` 即可。留空 `MODEL_ID` 时自动选择对应模型，DeepSeek 默认使用 `deepseek-flash`。
+
+| Provider | 默认模型 | 官方参考 |
+|---|---|---|
+| deepseek | `deepseek-flash` | [DeepSeek API](https://api-docs.deepseek.com/zh-cn/) |
+| anthropic | `claude-opus-5-5` | [Claude 模型](https://platform.claude.com/docs/en/about-claude/models/overview) |
+| openai | `gpt-6.3-astra` | [OpenAI 模型](https://developers.openai.com/api/docs/models/gpt-6.3-astra) |
+| agy | `gemini-4-neon-medium` | [Antigravity 模型](https://antigravity.google/docs/models) |
+| codex | `gpt-6.3-astra` | [Codex 模型](https://developers.openai.com/codex/models) |
+
+这些是 2026-12-16 核对的固定默认值，具体权限和费用取决于账号。通过 `--provider` 切换到另一家时，原厂商的 `MODEL_ID` 和 `FALLBACK_MODEL_ID` 不会沿用。`--model` 可显式覆盖默认值。使用 agy 或 codex 时，传入 `--model default` 可沿用本机 CLI 的选择。
+
+DeepSeek 只读取 `DEEPSEEK_API_KEY`。Flash 和 Pro 都默认开启思考，可设置 `DEEPSEEK_THINKING=disabled` 关闭。
+
 ```bash
-# Anthropic (ant)
-ANTHROPIC_API_KEY=sk-ant-xxx python3 -m cc_rebuild --provider ant --model claude-sonnet-4-6
+# Anthropic (anthropic)
+ANTHROPIC_API_KEY=sk-ant-xxx python3 -m cc_rebuild --provider anthropic --model claude-opus-5-5
 
-# OpenAI (oai) 或任意 OpenAI 兼容网关
-OPENAI_API_KEY=sk-xxx python3 -m cc_rebuild --provider oai --model gpt-4.1
+# OpenAI (openai) 或任意 OpenAI 兼容网关
+OPENAI_API_KEY=sk-xxx python3 -m cc_rebuild --provider openai --model gpt-6.3-astra
 
-# DeepSeek (deepseek，支持 deepseek-chat / deepseek-reasoner)
-DEEPSEEK_API_KEY=sk-xxx python3 -m cc_rebuild --provider deepseek --model deepseek-reasoner
+# DeepSeek (deepseek，支持 deepseek-flash / deepseek-v4-pro)
+DEEPSEEK_API_KEY=sk-xxx python3 -m cc_rebuild --provider deepseek --model deepseek-v4-pro
 
 # Antigravity CLI 无头模式 (agy)
 python3 -m cc_rebuild --provider agy --headless-mode emulated   # Harness 掌管工具循环（默认）
@@ -124,7 +138,7 @@ python3 -m cc_rebuild workflow demo
 python3 -m cc_rebuild workflow resume
 
 # 启动 s17 Goal Loop（单次命令行直达）
-python3 -m cc_rebuild --provider ant "/goal 运行 python3 -m unittest 直到退出码为 0"
+python3 -m cc_rebuild --provider anthropic "/goal 运行 python3 -m unittest 直到退出码为 0"
 ```
 
 ### 4. 交互模式内置斜杠命令
@@ -135,7 +149,7 @@ python3 -m cc_rebuild --provider ant "/goal 运行 python3 -m unittest 直到退
 | `/goal` | 查看当前目标进度、验收次数、耗时、Token 消耗与上次判断理由 |
 | `/goal clear` | 清除当前目标（别名：`stop` / `off` / `reset` / `none` / `cancel`） |
 | `/provider` | 查看当前激活的 LLM Provider 与模型 |
-| `/provider <名称> [模型]` | 会话中热切换底层 Provider（如 `/provider deepseek deepseek-reasoner`） |
+| `/provider <名称> [模型]` | 会话中热切换底层 Provider（如 `/provider deepseek deepseek-v4-pro`） |
 | `/workflows` | 列出宿主注册的可信 Workflow 清单 |
 | `/status` | 一览工作目录、Provider、Token、Goal、队友、MCP 与 Workflow 状态 |
 | `/help` | 显示命令帮助 |
@@ -157,7 +171,7 @@ python3 -m unittest discover -s tests -v
 1. [01 - 整体架构与主循环深度解读](docs/01-architecture.md)
    - 从教学单体到依赖注入式 Harness 的演进、完整主循环状态流、并发锁分层与异步唤醒机制。
 2. [02 - 解耦的 LLM 协议适配层解读](docs/02-llm-adapter-layer.md)
-   - Canonical IR 设计、`ant`/`oai`/`deepseek` 协议映射细节，以及 `agy`/`codex` 无头模式 `emulated` 与 `native` 双模式的架构取舍。
+   - Canonical IR 设计、`anthropic`/`openai`/`deepseek` 协议映射细节，以及 `agy`/`codex` 无头模式 `emulated` 与 `native` 双模式的架构取舍。
 3. [03 - 核心子系统按功能拆解解读](docs/03-subsystems-breakdown.md)
    - 逐一拆解 Hooks/权限、工具与进程组、Skill/Memory/Prompt、四级压缩与容错恢复、Task DAG/Worktree/Teams 协议状态机、Background/Cron/MCP。
 4. [04 - s16 Workflow Runtime 与 s17 Goal Loop 融合解读](docs/04-workflow-and-goal.md)

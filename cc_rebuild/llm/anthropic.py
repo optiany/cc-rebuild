@@ -1,4 +1,4 @@
-"""Anthropic Messages API adapter (`ant` / `anthropic`).
+"""Anthropic Messages API adapter (`anthropic`).
 
 Uses direct HTTP against `/v1/messages` with zero mandatory SDK dependency,
 translating cleanly between cc-rebuild's canonical IR and Anthropic wire format.
@@ -20,6 +20,7 @@ from .types import (
     Message,
     ProviderAuthError,
     TextBlock,
+    ThinkingBlock,
     ToolResultBlock,
     ToolUseBlock,
     Usage,
@@ -30,7 +31,7 @@ DEFAULT_ANTHROPIC_VERSION = "2023-06-01"
 
 
 class AnthropicProvider(LLMProvider):
-    name = "ant"
+    name = "anthropic"
 
     def __init__(
         self,
@@ -39,7 +40,10 @@ class AnthropicProvider(LLMProvider):
         api_version: str = DEFAULT_ANTHROPIC_VERSION,
         timeout: float = 120.0,
         transport: Callable[..., dict[str, Any]] | None = None,
+        *,
+        auth_token: str | None = None,
     ):
+        self.auth_token = (auth_token or "").strip()
         self.api_key = (api_key or "").strip()
         self.base_url = (base_url or DEFAULT_ANTHROPIC_BASE_URL).rstrip("/")
         self.api_version = api_version
@@ -78,17 +82,22 @@ class AnthropicProvider(LLMProvider):
                 }
                 for tool in request.tools
             ]
-        if request.temperature is not None:
+        if request.temperature is not None and not request.model.startswith(
+            ("claude-opus-5", "claude-sonnet-5", "claude-haiku-5", "claude-fable-5")
+        ):
             payload["temperature"] = request.temperature
         return payload
 
-    @staticmethod
-    def _encode_message(message: Message) -> dict[str, Any]:
+    @classmethod
+    def _encode_message(cls, message: Message) -> dict[str, Any]:
         if isinstance(message.content, str):
             return {"role": message.role, "content": message.content}
         blocks = []
         for block in message.content:
-            if isinstance(block, TextBlock):
+            if isinstance(block, ThinkingBlock):
+                if block.provider == cls.name:
+                    blocks.append(block.data)
+            elif isinstance(block, TextBlock):
                 blocks.append({"type": "text", "text": block.text})
             elif isinstance(block, ToolUseBlock):
                 blocks.append(
@@ -110,22 +119,28 @@ class AnthropicProvider(LLMProvider):
                 blocks.append(item)
         return {"role": message.role, "content": blocks}
 
-    @staticmethod
-    def parse_response(data: dict[str, Any]) -> LLMResponse:
+    @classmethod
+    def parse_response(cls, data: dict[str, Any]) -> LLMResponse:
         blocks: list[ContentBlock] = []
         for raw_block in data.get("content", []):
             if not isinstance(raw_block, dict):
                 continue
             btype = raw_block.get("type")
-            if btype == "text":
+            if btype in ("thinking", "redacted_thinking"):
+                blocks.append(ThinkingBlock(provider=cls.name, data=raw_block))
+            elif btype == "text":
                 blocks.append(TextBlock(text=str(raw_block.get("text", ""))))
             elif btype == "tool_use":
-                raw_input = raw_block.get("input", {})
+                if data.get("stop_reason") == "max_tokens":
+                    continue
+                raw_input = raw_block.get("input")
+                if not isinstance(raw_input, dict) or not raw_block.get("id") or not raw_block.get("name"):
+                    raise LLMError(f"[{cls.name}] Invalid tool_use block")
                 blocks.append(
                     ToolUseBlock(
                         id=str(raw_block.get("id", "")),
                         name=str(raw_block.get("name", "")),
-                        input=raw_input if isinstance(raw_input, dict) else {},
+                        input=raw_input,
                     )
                 )
 
@@ -155,14 +170,13 @@ class AnthropicProvider(LLMProvider):
         )
 
     def complete(self, request: LLMRequest) -> LLMResponse:
-        if not self.api_key:
-            raise ProviderAuthError(
-                "[ant] ANTHROPIC_API_KEY is not set. Configure it in .env or environment."
-            )
-        headers = {
-            "x-api-key": self.api_key,
-            "anthropic-version": self.api_version,
-        }
+        headers = {"anthropic-version": self.api_version}
+        if self.api_key:
+            headers["x-api-key"] = self.api_key
+        elif self.auth_token:
+            headers["Authorization"] = f"Bearer {self.auth_token}"
+        else:
+            raise ProviderAuthError(f"[{self.name}] {self.name.upper()}_API_KEY is not set.")
         payload = self.build_payload(request)
         data = self._transport(
             self._messages_url(),
@@ -172,8 +186,8 @@ class AnthropicProvider(LLMProvider):
             timeout=self.timeout,
         )
         if "error" in data and "content" not in data:
-            raise LLMError(f"[ant] API error: {data['error']}")
+            raise LLMError(f"[{self.name}] API error: {data['error']}")
         return self.parse_response(data)
 
     def describe(self) -> str:
-        return f"ant ({self.base_url})"
+        return f"anthropic ({self.base_url})"

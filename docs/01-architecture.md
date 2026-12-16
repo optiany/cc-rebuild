@@ -96,9 +96,9 @@ cc-rebuild/
 │       ├── __init__.py
 │       ├── types.py          # Canonical IR（Message / ContentBlock / ToolDefinition / Error）
 │       ├── base.py           # LLMProvider 抽象接口 + stdlib HTTP 传输 + 错误分类
-│       ├── anthropic.py      # Anthropic Messages API 适配器 (ant)
-│       ├── openai.py         # OpenAI Chat Completions 适配器 (oai)
-│       ├── deepseek.py       # DeepSeek 适配器 (Chat & Reasoner / 双协议)
+│       ├── anthropic.py      # Anthropic Messages API 适配器 (anthropic)
+│       ├── openai.py         # OpenAI Chat Completions 适配器 (openai)
+│       ├── deepseek.py       # DeepSeek 适配器 (Flash & Pro / 双协议)
 │       ├── headless_base.py  # 无头 CLI 公共 Prompt 渲染、JSON 工具信封与子进程执行
 │       ├── agy.py            # Antigravity CLI 无头模式适配器 (`agy -p`)
 │       ├── codex.py          # Codex CLI 无头模式适配器 (`codex exec`)

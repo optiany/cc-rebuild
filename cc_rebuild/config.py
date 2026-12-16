@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from .llm.factory import default_model_for, normalize_provider_name
+from .llm.factory import DEFAULT_PROVIDER, default_model_for, normalize_provider_name
 
 
 def load_dotenv_file(dotenv_path: Path, override: bool = False) -> None:
@@ -39,8 +39,8 @@ def load_dotenv_file(dotenv_path: Path, override: bool = False) -> None:
 @dataclass
 class RuntimeConfig:
     workdir: Path
-    provider: str = "ant"
-    model: str = "claude-sonnet-4-6"
+    provider: str = DEFAULT_PROVIDER
+    model: str = ""
     fallback_model: str | None = None
     goal_evaluator_provider: str | None = None
     goal_evaluator_model: str | None = None
@@ -63,6 +63,12 @@ class RuntimeConfig:
 
     # Interactive permissions
     interactive_permissions: bool = True
+
+    def __post_init__(self) -> None:
+        self.provider = normalize_provider_name(self.provider)
+        self.model = self.model.strip() or default_model_for(self.provider)
+        if self.goal_evaluator_provider:
+            self.goal_evaluator_provider = normalize_provider_name(self.goal_evaluator_provider)
 
     @property
     def skills_dir(self) -> Path:
@@ -119,14 +125,11 @@ class RuntimeConfig:
             if package_root != root:
                 load_dotenv_file(package_root / ".env", override=False)
 
-        resolved_provider = normalize_provider_name(
-            provider or os.getenv("LLM_PROVIDER", "ant")
-        )
-        resolved_model = (
-            model
-            or os.getenv("MODEL_ID")
-            or default_model_for(resolved_provider)
-        )
+        configured = os.getenv("LLM_PROVIDER", DEFAULT_PROVIDER)
+        resolved_provider = normalize_provider_name(provider or configured)
+        # A model or fallback configured for one provider cannot follow a CLI switch.
+        same_provider = resolved_provider == normalize_provider_name(configured)
+        resolved_model = model or (os.getenv("MODEL_ID", "") if same_provider else "")
         env_max_turns = int(os.getenv("MAX_TURNS", "0") or "0")
         resolved_max_turns = (
             max_turns if max_turns is not None else (env_max_turns or None)
@@ -135,12 +138,8 @@ class RuntimeConfig:
             workdir=root,
             provider=resolved_provider,
             model=resolved_model,
-            fallback_model=os.getenv("FALLBACK_MODEL_ID") or None,
-            goal_evaluator_provider=(
-                normalize_provider_name(os.environ["GOAL_EVALUATOR_PROVIDER"])
-                if os.getenv("GOAL_EVALUATOR_PROVIDER")
-                else None
-            ),
+            fallback_model=(os.getenv("FALLBACK_MODEL_ID") or None) if same_provider else None,
+            goal_evaluator_provider=os.getenv("GOAL_EVALUATOR_PROVIDER") or None,
             goal_evaluator_model=os.getenv("GOAL_EVALUATOR_MODEL_ID") or None,
             headless_tool_mode=(
                 headless_tool_mode

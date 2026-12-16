@@ -42,7 +42,7 @@ Workflow 脚本拿到的上下文 `ctx` 故意非常克制——它不能直接�
 
 ### 1.3 结构化输出兜底与并发安全的断点续跑
 
-1. **Schema 校验 + 单次重试**：`ctx.agent(schema=...)` 不仅会把 `schema` 传给 `LLMRequest.json_schema`（在 `oai`/`agy`/`codex` 上直接激活原生结构化输出），拿到结果后还会过一遍 `SimpleJsonSchema.validate()`。不合法就追加 `"Return valid JSON."` 重试一次，再不合法则直接抛 `WorkflowInputError`，绝不把脏数据放进下游代码。
+1. **Schema 校验 + 单次重试**：`ctx.agent(schema=...)` 不仅会把 `schema` 传给 `LLMRequest.json_schema`（在 `openai`/`agy`/`codex` 上直接激活原生结构化输出），拿到结果后还会过一遍 `SimpleJsonSchema.validate()`。不合法就追加 `"Return valid JSON."` 重试一次，再不合法则直接抛 `WorkflowInputError`，绝不把脏数据放进下游代码。
 2. **不依赖并发顺序的稳定缓存键**：
    在 `parallel()` 和 `pipeline()` 里，谁先跑完是不确定的。因此 `WorkflowJournal` 用调用内容本身算进程稳定的 SHA-256 哈希（不用 Python 带随机盐的 `hash()`）：
    ```python
@@ -89,8 +89,8 @@ if not response.has_tool_use:
 
 - **工具隔离**：`PromptGoalEvaluator` 发起一次完全独立的无工具 `LLMRequest`（传入 `GOAL_EVALUATION_SCHEMA`），它无法自己跑命令，只能以对话记录中的实际工具输出为唯一证据，不会被主模型的口头宣称“测试全过了”蒙混过关。
 - **跨 Provider 异构验收**：得益于解耦的 `LLMProvider` 层，你可以在 `.env` 中自由混搭干活模型与验收模型！例如：
-  - 主 Worker 用 `codex`（或 `deepseek-reasoner`、`agy`）大步写代码；
-  - `GOAL_EVALUATOR_PROVIDER=ant` + `GOAL_EVALUATOR_MODEL_ID=claude-haiku-4-5` 用轻量高速模型做独立裁判！
+  - 主 Worker 用 `codex`（或 `deepseek-v4-pro`、`agy`）大步写代码；
+  - `GOAL_EVALUATOR_PROVIDER=anthropic` + `GOAL_EVALUATOR_MODEL_ID=claude-haiku-5-5` 用轻量高速模型做独立裁判！
 - **状态恢复**：`GoalController.restore(evaluator, events)` 支持从持久化的 `goal_status` 事件流重建未完成的目标状态，已达成/已失败/已清除的历史目标不会被误拉起。
 
 ---

@@ -246,7 +246,7 @@ class ContextCompactor:
 
     def summarize_history(self, messages: list[Message]) -> str:
         conversation = json.dumps(
-            [m.to_dict() for m in messages], default=str
+            [m.to_dict(include_reasoning=False) for m in messages], default=str
         )[:80000]
         handoff_system = (
             "Create a compact factual state summary for a coding agent. "

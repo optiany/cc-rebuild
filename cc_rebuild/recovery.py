@@ -59,15 +59,18 @@ def call_with_retry(
     base_delay_ms: int = 500,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> T:
-    for attempt in range(max_retries):
+    for attempt in range(max_retries + 1):
         try:
             result = fn()
             state.consecutive_529 = 0
             return result
         except Exception as exc:
+            if attempt == max_retries:
+                raise
             name = type(exc).__name__.lower()
             msg = str(exc).lower()
             if isinstance(exc, RateLimitError) or "ratelimit" in name or "429" in msg:
+                state.consecutive_529 = 0
                 delay = retry_delay(attempt, base_delay_ms)
                 print(
                     f"  \033[33m[429] retry {attempt + 1}/{max_retries} "
@@ -85,6 +88,7 @@ def call_with_retry(
                 if (
                     state.consecutive_529 >= max_consecutive_529
                     and state.fallback_model
+                    and state.fallback_model != state.current_model
                 ):
                     state.current_model = state.fallback_model
                     state.consecutive_529 = 0

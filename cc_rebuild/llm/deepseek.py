@@ -1,33 +1,34 @@
-"""DeepSeek API adapter (`deepseek` / `ds`).
-
-Specializes the OpenAI-compatible protocol for DeepSeek's API quirks:
-  1. Defaults to `https://api.deepseek.com` (and optionally supports DeepSeek's
-     Anthropic-compatible endpoint via `protocol="anthropic"`).
-  2. Uses `response_format={"type": "json_object"}` + schema prompt injection
-     (DeepSeek does not support OpenAI's `json_schema` response_format mode).
-  3. Reasoning model support (`deepseek-reasoner` / `r1`):
-     - Preserves `reasoning_content` on assistant messages within an ongoing
-       tool-call turn, and drops stale `reasoning_content` from earlier turns to
-       save bandwidth and avoid API rejections.
-     - Strips unsupported `temperature` on strict reasoner models.
-"""
+"""DeepSeek Flash and Pro via Chat Completions or Anthropic Messages."""
 
 from __future__ import annotations
 
 from typing import Any, Callable
 
 from .anthropic import AnthropicProvider
-from .base import LLMProvider
 from .openai import OpenAIProvider
-from .types import LLMRequest, LLMResponse
+from .types import LLMRequest, LLMResponse, Message
 
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 DEFAULT_DEEPSEEK_ANTHROPIC_URL = "https://api.deepseek.com/anthropic"
 
 
-def _is_reasoner_model(model: str) -> bool:
-    lower = model.lower()
-    return "reasoner" in lower or "r1" in lower
+def _apply_thinking(payload: dict[str, Any], thinking: str) -> None:
+    payload["thinking"] = {"type": thinking}
+    if thinking == "enabled":
+        payload.pop("temperature", None)
+
+
+class _DeepSeekMessages(AnthropicProvider):
+    name = "deepseek"
+
+    def __init__(self, *, thinking: str, **kwargs: Any):
+        super().__init__(**kwargs)
+        self.thinking = thinking
+
+    def build_payload(self, request: LLMRequest) -> dict[str, Any]:
+        payload = super().build_payload(request)
+        _apply_thinking(payload, self.thinking)
+        return payload
 
 
 class DeepSeekProvider(OpenAIProvider):
@@ -40,60 +41,56 @@ class DeepSeekProvider(OpenAIProvider):
         protocol: str = "openai",
         timeout: float = 120.0,
         transport: Callable[..., dict[str, Any]] | None = None,
+        *,
+        thinking: str = "enabled",
     ):
-        self.protocol = (protocol or "openai").strip().lower()
-        resolved_base = base_url or (
-            DEFAULT_DEEPSEEK_ANTHROPIC_URL
-            if self.protocol == "anthropic"
-            else DEFAULT_DEEPSEEK_BASE_URL
-        )
+        self.protocol = protocol.strip().lower() or "openai"
+        self.thinking = thinking.strip().lower() or "enabled"
+        if self.protocol not in ("openai", "anthropic"):
+            raise ValueError("DEEPSEEK_PROTOCOL must be openai or anthropic")
+        if self.thinking not in ("enabled", "disabled"):
+            raise ValueError("DEEPSEEK_THINKING must be enabled or disabled")
+
+        base = (base_url or DEFAULT_DEEPSEEK_BASE_URL).rstrip("/")
+        if base in (DEFAULT_DEEPSEEK_BASE_URL, DEFAULT_DEEPSEEK_ANTHROPIC_URL):
+            base = (
+                DEFAULT_DEEPSEEK_ANTHROPIC_URL
+                if self.protocol == "anthropic"
+                else DEFAULT_DEEPSEEK_BASE_URL
+            )
         super().__init__(
             api_key=api_key,
-            base_url=resolved_base,
+            base_url=base,
             timeout=timeout,
             transport=transport,
             use_json_schema_response_format=False,
         )
-        self._anthropic_delegate: LLMProvider | None = (
-            AnthropicProvider(
-                api_key=api_key,
-                base_url=resolved_base,
-                timeout=timeout,
-                transport=transport,
+        self._anthropic_delegate = None
+        if self.protocol == "anthropic":
+            self._anthropic_delegate = _DeepSeekMessages(
+                api_key=api_key, base_url=base, timeout=timeout,
+                transport=transport, thinking=self.thinking,
             )
-            if self.protocol == "anthropic"
-            else None
-        )
 
-    def _completions_url(self) -> str:
-        if self.base_url.endswith("/chat/completions"):
-            return self.base_url
-        if self.base_url.endswith("/v1"):
-            return f"{self.base_url}/chat/completions"
-        return f"{self.base_url}/v1/chat/completions"
+    def _encode_single_message(self, msg: Message) -> list[dict[str, Any]]:
+        items = super()._encode_single_message(msg)
+        if msg.role == "assistant" and msg.reasoning_content is not None:
+            items[0]["reasoning_content"] = msg.reasoning_content
+        return items
 
     def build_payload(self, request: LLMRequest) -> dict[str, Any]:
+        if self._anthropic_delegate:
+            return self._anthropic_delegate.build_payload(request)
         payload = super().build_payload(request)
-        if _is_reasoner_model(request.model):
-            payload.pop("temperature", None)
-            # Keep reasoning_content only on assistant messages belonging to the
-            # latest user turn (after the most recent non-tool user message).
-            msgs = payload["messages"]
-            last_plain_user_idx = -1
-            for idx, msg in enumerate(msgs):
-                if msg.get("role") == "user":
-                    last_plain_user_idx = idx
-            for idx, msg in enumerate(msgs):
-                if msg.get("role") == "assistant" and idx < last_plain_user_idx:
-                    msg.pop("reasoning_content", None)
-        else:
-            for msg in payload["messages"]:
-                if msg.get("role") == "assistant":
-                    msg.pop("reasoning_content", None)
+        _apply_thinking(payload, self.thinking)
+        # With tools, DeepSeek expects reasoning from all prior turns.
+        if not request.tools or self.thinking == "disabled":
+            for message in payload["messages"]:
+                message.pop("reasoning_content", None)
         return payload
 
     def complete(self, request: LLMRequest) -> LLMResponse:
-        if self._anthropic_delegate is not None:
+        if self._anthropic_delegate:
             return self._anthropic_delegate.complete(request)
         return super().complete(request)
 

@@ -164,7 +164,10 @@ class AgentHarness:
                 if config.goal_evaluator_provider
                 else self.provider
             )
-            eval_model = config.goal_evaluator_model or self.model
+            eval_model = config.goal_evaluator_model or (
+                default_model_for(config.goal_evaluator_provider)
+                if config.goal_evaluator_provider else self.model
+            )
             goal_evaluator = PromptGoalEvaluator(eval_provider, eval_model)
         self.goal = GoalController(
             evaluator=goal_evaluator,
@@ -201,6 +204,8 @@ class AgentHarness:
         new_model = model or default_model_for(canonical)
         self.provider = new_provider
         self.model = new_model
+        if canonical != self.config.provider:
+            self.config.fallback_model = None
         self.config.provider = canonical
         self.config.model = new_model
 
@@ -622,15 +627,19 @@ class AgentHarness:
         max_tokens: int,
     ) -> LLMResponse:
         system = self.prompt_assembler.assemble(self.context)
-        request = LLMRequest(
-            model=state.current_model,
-            system=system,
-            messages=self.messages,
-            tools=tools,
-            max_tokens=max_tokens,
-        )
+
+        def complete_attempt() -> LLMResponse:
+            request = LLMRequest(
+                model=state.current_model,
+                system=system,
+                messages=self.messages,
+                tools=tools,
+                max_tokens=max_tokens,
+            )
+            return self.provider.complete(request)
+
         return call_with_retry(
-            lambda: self.provider.complete(request),
+            complete_attempt,
             state,
             max_retries=self.config.max_retries,
             max_consecutive_529=self.config.max_consecutive_529,
@@ -862,7 +871,7 @@ class AgentHarness:
                     "  /goal <condition>      Set a completion goal and start working\n"
                     "  /goal clear            Clear active goal (aliases: stop/off/reset/none/cancel)\n"
                     "  /provider              Show current LLM provider and model\n"
-                    "  /provider <p> [model]  Hot-switch provider (ant|oai|deepseek|agy|codex|mock)\n"
+                    "  /provider <p> [model]  Hot-switch provider (anthropic|openai|deepseek|agy|codex|mock)\n"
                     "  /workflows             List registered host workflows\n"
                     "  /status                Show runtime status summary\n"
                     "  q / exit               Quit"

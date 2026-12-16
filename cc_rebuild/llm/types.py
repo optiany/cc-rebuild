@@ -58,15 +58,29 @@ class ToolResultBlock:
         return data
 
 
-ContentBlock = Union[TextBlock, ToolUseBlock, ToolResultBlock]
+@dataclass
+class ThinkingBlock:
+    """Opaque signed block. Only replay to the provider that produced it."""
+
+    provider: str
+    data: dict[str, Any]
+    type: Literal["provider_thinking"] = "provider_thinking"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"type": self.type, "provider": self.provider, "data": self.data}
+
+
+ContentBlock = Union[TextBlock, ToolUseBlock, ToolResultBlock, ThinkingBlock]
 
 
 def block_from_dict(data: Any) -> ContentBlock:
     """Convert a raw dict or existing block object into a canonical ContentBlock."""
-    if isinstance(data, (TextBlock, ToolUseBlock, ToolResultBlock)):
+    if isinstance(data, (TextBlock, ToolUseBlock, ToolResultBlock, ThinkingBlock)):
         return data
     if isinstance(data, dict):
         btype = data.get("type")
+        if btype == "provider_thinking":
+            return ThinkingBlock(provider=data["provider"], data=data["data"])
         if btype == "text":
             return TextBlock(text=str(data.get("text", "")))
         if btype == "tool_use":
@@ -108,7 +122,7 @@ def block_from_dict(data: Any) -> ContentBlock:
 class Message:
     role: Literal["user", "assistant"]
     content: str | list[ContentBlock]
-    # Preserved for reasoning models (e.g. DeepSeek-Reasoner multi-turn tool use)
+    # Preserved for reasoning models (e.g. DeepSeek multi-turn tool use)
     reasoning_content: str | None = None
 
     @classmethod
@@ -155,16 +169,19 @@ class Message:
     def has_tool_result(self) -> bool:
         return self.role == "user" and bool(self.tool_results())
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, include_reasoning: bool = True) -> dict[str, Any]:
         serialized: dict[str, Any] = {
             "role": self.role,
             "content": (
                 self.content
                 if isinstance(self.content, str)
-                else [block.to_dict() for block in self.content]
+                else [
+                    block.to_dict() for block in self.content
+                    if include_reasoning or not isinstance(block, ThinkingBlock)
+                ]
             ),
         }
-        if self.reasoning_content is not None:
+        if include_reasoning and self.reasoning_content is not None:
             serialized["reasoning_content"] = self.reasoning_content
         return serialized
 

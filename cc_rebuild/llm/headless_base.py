@@ -136,7 +136,8 @@ def _render_block(block: ContentBlock) -> str:
     if isinstance(block, ToolResultBlock):
         err = " error=true" if block.is_error else ""
         return f"[tool_result tool_use_id={block.tool_use_id}{err}]\n{block.content}"
-    return str(block)
+    # Provider-specific thinking blocks must stay out of CLI prompts.
+    return ""
 
 
 def render_headless_prompt(

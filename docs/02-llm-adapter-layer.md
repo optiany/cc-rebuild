@@ -38,15 +38,15 @@ LLMResponse(content, stop_reason, usage, model, reasoning_content)
 
 ## 2. 三大 HTTP API 适配器对比
 
-| 维度 | `ant` (`AnthropicProvider`) | `oai` (`OpenAIProvider`) | `deepseek` (`DeepSeekProvider`) |
+| 维度 | `anthropic` (`AnthropicProvider`) | `openai` (`OpenAIProvider`) | `deepseek` (`DeepSeekProvider`) |
 |---|---|---|---|
-| **默认端点** | `https://api.anthropic.com/v1/messages` | `https://api.openai.com/v1/chat/completions` | `https://api.deepseek.com/v1/chat/completions`（可选 `/anthropic`） |
+| **默认端点** | `https://api.anthropic.com/v1/messages` | `https://api.openai.com/v1/chat/completions` | `https://api.deepseek.com/chat/completions`（可选 `/anthropic`） |
 | **鉴权头** | `x-api-key` + `anthropic-version` | `Authorization: Bearer` | `Authorization: Bearer` |
 | **System Prompt** | 顶层 `system` 字段 | 插入首位 `{"role": "system"}` 消息 | 同 OpenAI（或走 Anthropic 委托） |
 | **工具定义** | `{name, description, input_schema}` | `{type: "function", function: {name, description, parameters}}` | 同 OpenAI |
 | **工具结果 + 后台通知混合消息** | 单条 `user` 消息内的 `tool_result` + `text` blocks | 拆分为多条 `role: "tool"` + 末尾一条 `role: "user"` 消息 | 同 OpenAI |
 | **结构化输出 (`json_schema`)** | 注入 System Prompt 约束 | `response_format: {type: "json_schema", ...}` | `response_format: {type: "json_object"}` + Schema 提示注入 |
-| **特殊模型处理** | 支持各类 Anthropic 兼容中转（MiniMax/GLM/Kimi） | 兼容任意 OpenAI 协议网关（OpenRouter/vLLM/Ollama） | 识别 `reasoner`/`r1`：保留当前轮 `reasoning_content`、清理历史轮 `reasoning_content`、移除 `temperature` |
+| **模型参数** | Opus 5.5 保留带签名的思考块，省略采样温度 | GPT-6.3 Astra 使用 `max_completion_tokens` | 思考模式下省略 `temperature` |
 
 ### 关键细节 1：混合 `tool_result` + `<task_notification>` 的 OpenAI 翻译
 
@@ -58,14 +58,11 @@ LLMResponse(content, stop_reason, usage, model, reasoning_content)
 
 因此，后台通知、Cron 注入、多工具并发调用在 OpenAI / DeepSeek 上完全不丢信息、不破坏协议顺序。
 
-### 关键细节 2：DeepSeek Reasoner 的 `reasoning_content` 生命周期
+### 关键细节 2：DeepSeek 的思考模式与工具调用
 
-DeepSeek 推理模型（如 `deepseek-reasoner`）在多轮工具调用中有一条容易踩坑的协议约束：
-- **同一轮内的多步工具调用**：回传 `assistant` 消息时必须带上模型上次返回的 `reasoning_content`；
-- **跨用户回合的历史消息**：应当剥离旧轮次的 `reasoning_content`，避免浪费上下文或触发 API 报错；
-- 同时严格推理模型不支持传入 `temperature`。
+`deepseek-flash` 和 `deepseek-v4-pro` 共用 `DEEPSEEK_THINKING` 开关，默认 `enabled`。使用 OpenAI 格式时，携带工具的请求会回传历史各轮已有的 `reasoning_content`。无工具或关闭思考时省略该字段。详见[官方思考模式指南](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode)。
 
-`DeepSeekProvider.build_payload()` 自动定位最后一个普通 `user` 消息的索引，仅保留该索引之后的 `assistant.reasoning_content`，并自动移除 `temperature`。此外，如果用户更喜欢 DeepSeek 的 Anthropic 兼容端点，只需配置 `DEEPSEEK_PROTOCOL=anthropic`，适配器会自动委托给 `AnthropicProvider`。
+设置 `DEEPSEEK_PROTOCOL=anthropic` 可改用 Messages 格式。使用官方地址时无需填写 `DEEPSEEK_BASE_URL`，程序会自动选择对应路径。自定义网关需提供所选协议的基础地址。Messages 适配器按原顺序回传同一厂商返回的思考块和签名，切换厂商后忽略其他厂商的思考块。
 
 ---
 

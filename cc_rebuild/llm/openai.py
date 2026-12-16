@@ -1,4 +1,4 @@
-"""OpenAI Chat Completions API adapter (`oai` / `openai`).
+"""OpenAI Chat Completions API adapter (`openai`).
 
 Handles full bidirectional translation between cc-rebuild's canonical IR and
 OpenAI's `/v1/chat/completions` protocol:
@@ -13,7 +13,6 @@ OpenAI's `/v1/chat/completions` protocol:
 from __future__ import annotations
 
 import json
-import secrets
 from typing import Any, Callable
 
 from .base import LLMProvider, http_post_json
@@ -36,17 +35,17 @@ DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 def _parse_json_arguments(raw_args: Any) -> dict[str, Any]:
     if isinstance(raw_args, dict):
         return raw_args
-    if not isinstance(raw_args, str) or not raw_args.strip():
-        return {}
     try:
         parsed = json.loads(raw_args)
-    except json.JSONDecodeError:
-        return {"_raw_arguments": raw_args}
-    return parsed if isinstance(parsed, dict) else {"value": parsed}
+    except (TypeError, ValueError) as exc:
+        raise LLMError("Tool arguments are not valid JSON") from exc
+    if not isinstance(parsed, dict):
+        raise LLMError("Tool arguments must be a JSON object")
+    return parsed
 
 
 class OpenAIProvider(LLMProvider):
-    name = "oai"
+    name = "openai"
 
     def __init__(
         self,
@@ -107,8 +106,6 @@ class OpenAIProvider(LLMProvider):
                 ]
             elif item["content"] is None:
                 item["content"] = ""
-            if msg.reasoning_content is not None:
-                item["reasoning_content"] = msg.reasoning_content
             return [item]
 
         # User message: may contain pure text, tool_result blocks, or both
@@ -153,7 +150,9 @@ class OpenAIProvider(LLMProvider):
                 }
                 for tool in request.tools
             ]
-        if request.temperature is not None:
+        if request.model.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4")):
+            payload["max_completion_tokens"] = payload.pop("max_tokens")
+        elif request.temperature is not None:
             payload["temperature"] = request.temperature
         if request.json_schema is not None:
             if self.use_json_schema_response_format:
@@ -168,11 +167,11 @@ class OpenAIProvider(LLMProvider):
                 payload["response_format"] = {"type": "json_object"}
         return payload
 
-    @staticmethod
-    def parse_response(data: dict[str, Any]) -> LLMResponse:
+    @classmethod
+    def parse_response(cls, data: dict[str, Any]) -> LLMResponse:
         choices = data.get("choices") or []
         if not choices:
-            raise LLMError(f"[oai] Response contained no choices: {data}")
+            raise LLMError(f"[{cls.name}] Response contained no choices: {data}")
         choice = choices[0]
         message = choice.get("message") or {}
 
@@ -185,17 +184,21 @@ class OpenAIProvider(LLMProvider):
                 if isinstance(part, dict) and part.get("type") == "text":
                     blocks.append(TextBlock(text=str(part.get("text", ""))))
 
-        for call in message.get("tool_calls") or []:
+        finish = str(choice.get("finish_reason") or "stop")
+        # A truncated call cannot be executed or replayed without its result.
+        calls = [] if finish == "length" else message.get("tool_calls") or []
+        for call in calls:
             fn = call.get("function") or {}
+            if not call.get("id") or not fn.get("name"):
+                raise LLMError(f"[{cls.name}] Tool call missing id or function name")
             blocks.append(
                 ToolUseBlock(
-                    id=str(call.get("id") or f"call_{secrets.token_hex(6)}"),
+                    id=str(call["id"]),
                     name=str(fn.get("name") or ""),
                     input=_parse_json_arguments(fn.get("arguments")),
                 )
             )
 
-        finish = str(choice.get("finish_reason") or "stop")
         if finish == "length":
             stop_reason = "max_tokens"
         elif finish == "tool_calls" or any(
@@ -223,7 +226,7 @@ class OpenAIProvider(LLMProvider):
     def complete(self, request: LLMRequest) -> LLMResponse:
         if not self.api_key:
             raise ProviderAuthError(
-                f"[{self.name}] API key is not set. Configure it in .env or environment."
+                f"[{self.name}] {self.name.upper()}_API_KEY is not set. Configure it in .env or environment."
             )
         headers = {"Authorization": f"Bearer {self.api_key}"}
         payload = self.build_payload(request)

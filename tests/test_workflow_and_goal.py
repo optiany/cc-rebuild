@@ -238,10 +238,10 @@ class TestWorkflowAndGoalIntegration(unittest.TestCase):
             self.assertEqual(payload["task"]["status"], "completed")
 
             # Verify hot-switching providers mid-session works seamlessly
-            sw = harness.submit("/provider deepseek deepseek-reasoner")
+            sw = harness.submit("/provider deepseek deepseek-v4-pro")
             self.assertEqual(sw.status, "switched")
             self.assertEqual(harness.provider.name, "deepseek")
-            self.assertEqual(harness.model, "deepseek-reasoner")
+            self.assertEqual(harness.model, "deepseek-v4-pro")
 
             sw_agy = harness.submit("/provider agy")
             self.assertEqual(sw_agy.status, "switched")

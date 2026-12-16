@@ -10,24 +10,24 @@ from pathlib import Path
 
 from .config import RuntimeConfig
 from .harness import AgentHarness
-from .llm.factory import DEFAULT_MODELS, SUPPORTED_PROVIDERS
+from .llm.factory import DEFAULT_MODELS, DEFAULT_PROVIDER, PROVIDER_ALIASES
 from .workflow import WorkflowRuntime
 
 
 def _print_providers() -> None:
     print("Supported LLM providers in cc-rebuild:\n")
     rows = [
-        ("ant", "Anthropic Messages API (/v1/messages)", DEFAULT_MODELS["ant"], "ANTHROPIC_API_KEY"),
-        ("oai", "OpenAI Chat Completions (/v1/chat/completions)", DEFAULT_MODELS["oai"], "OPENAI_API_KEY"),
-        ("deepseek", "DeepSeek Chat & Reasoner (OpenAI or Anthropic proto)", DEFAULT_MODELS["deepseek"], "DEEPSEEK_API_KEY"),
+        ("anthropic", "Anthropic Messages API (/v1/messages)", DEFAULT_MODELS["anthropic"], "ANTHROPIC_API_KEY"),
+        ("openai", "OpenAI Chat Completions (/v1/chat/completions)", DEFAULT_MODELS["openai"], "OPENAI_API_KEY"),
+        ("deepseek", "DeepSeek Flash / Pro (default protocol: OpenAI)", DEFAULT_MODELS["deepseek"], "DEEPSEEK_API_KEY"),
         ("agy", f"Antigravity CLI headless (`agy -p`) [{ 'installed' if shutil.which('agy') else 'not found' }]", DEFAULT_MODELS["agy"], "local `agy login`"),
         ("codex", f"Codex CLI headless (`codex exec`) [{ 'installed' if shutil.which('codex') else 'not found' }]", DEFAULT_MODELS["codex"], "local `codex login`"),
         ("mock", "Deterministic offline mock provider", DEFAULT_MODELS["mock"], "(none)"),
     ]
-    print(f"  {'PROVIDER':<10} {'DEFAULT MODEL':<18} {'AUTH':<20} DESCRIPTION")
+    print(f"  {'PROVIDER':<10} {'DEFAULT MODEL':<22} {'AUTH':<20} DESCRIPTION")
     print("  " + "-" * 96)
     for name, desc, model, auth in rows:
-        print(f"  {name:<10} {model:<18} {auth:<20} {desc}")
+        print(f"  {name:<10} {model:<22} {auth:<20} {desc}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -41,13 +41,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--provider",
         "-p",
-        choices=[*SUPPORTED_PROVIDERS, "anthropic", "openai", "ds", "agy-headless", "codex-headless"],
-        help="LLM provider adapter (overrides LLM_PROVIDER).",
+        choices=tuple(PROVIDER_ALIASES),
+        help=f"LLM provider adapter (overrides LLM_PROVIDER, default: {DEFAULT_PROVIDER}).",
     )
     parser.add_argument(
         "--model",
         "-m",
-        help="Model ID (overrides MODEL_ID).",
+        help="Model ID (overrides MODEL_ID for the selected provider).",
     )
     parser.add_argument(
         "--headless-mode",
@@ -98,17 +98,20 @@ def main(argv: list[str] | None = None) -> int:
         asyncio.run(runtime.run_demo(resume=(ns.args[1] == "resume")))
         return 0
 
-    config = RuntimeConfig.from_env(
-        workdir=ns.workdir,
-        provider=ns.provider,
-        model=ns.model,
-        headless_tool_mode=ns.headless_mode,
-        max_turns=ns.max_turns,
-    )
-    if ns.no_confirm:
-        config.interactive_permissions = False
+    try:
+        config = RuntimeConfig.from_env(
+            workdir=ns.workdir,
+            provider=ns.provider,
+            model=ns.model,
+            headless_tool_mode=ns.headless_mode,
+            max_turns=ns.max_turns,
+        )
+        if ns.no_confirm:
+            config.interactive_permissions = False
 
-    harness = AgentHarness(config, register_signals=True)
+        harness = AgentHarness(config, register_signals=True)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     # One-shot mode (e.g. `cc-rebuild "/goal pytest exits 0"`)
     if ns.args:
@@ -119,7 +122,7 @@ def main(argv: list[str] | None = None) -> int:
         if result.reason:
             print(f"\n[{result.status}] {result.reason}")
         harness.stop_services()
-        return 0
+        return 1 if result.status == "error" else 0
 
     # Interactive REPL mode
     harness.console.cli_active = True
