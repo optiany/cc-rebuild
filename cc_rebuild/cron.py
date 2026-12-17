@@ -6,7 +6,6 @@ import json
 import os
 import random
 import threading
-import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -107,12 +106,14 @@ class CronScheduler:
     """Manages durable & session cron jobs and delivers fired prompts to the loop."""
 
     def __init__(self, durable_path: Path):
+        """先加载任务，单次运行也能看到已有任务。start 仅负责启动线程。"""
         self.durable_path = durable_path
         self.jobs: dict[str, CronJob] = {}
         self.queue: list[CronJob] = []
         self.lock = threading.RLock()
         self._last_fired: dict[str, str] = {}
         self._started = False
+        self.load_durable()
         self._stop_event = threading.Event()
 
     def save_durable(self) -> None:
@@ -248,7 +249,6 @@ class CronScheduler:
         with self.lock:
             if self._started:
                 return
-            self.load_durable()
             self._stop_event.clear()
 
             def _loop() -> None:

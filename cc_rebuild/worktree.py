@@ -6,14 +6,12 @@ on branch `wt/<name>`) while keeping `remove_worktree` strictly host-side.
 
 from __future__ import annotations
 
-import re
 import subprocess
 from pathlib import Path
-from typing import Callable
 
+from .background import BackgroundTaskManager
 from .tasks import Task, TaskStore
-
-VALID_WORKTREE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+from .tools.definitions import VALID_WORKTREE_NAME
 
 
 def validate_worktree_name(name: str) -> str | None:
@@ -22,29 +20,24 @@ def validate_worktree_name(name: str) -> str | None:
             "worktree name must be 1-64 letters, digits, dots, "
             "underscores, or dashes, and start with a letter or digit"
         )
-    if name in {".", ".."} or ".." in name:
-        return "worktree name cannot contain '..'"
     return None
 
 
 class WorktreeManager:
+    """管理任务工作树，并在清理前检查后台进程。"""
+
     def __init__(
         self,
         workdir: Path,
         task_store: TaskStore,
-        worktrees_dir: Path | None = None,
-        has_running_background_in_cwd: Callable[[Path], bool] | None = None,
+        background: BackgroundTaskManager,
     ):
+        """绑定任务目录解析和后台任务检查。"""
         self.workdir = workdir.resolve()
         self.task_store = task_store
-        self.worktrees_dir = (
-            worktrees_dir or (self.workdir / ".worktrees")
-        ).resolve()
-        self._has_running_bg = has_running_background_in_cwd or (lambda _p: False)
+        self.worktrees_dir = (self.workdir / ".worktrees").resolve()
+        self.background = background
         self.task_store.set_worktree_resolver(self.task_worktree_cwd)
-
-    def set_background_checker(self, checker: Callable[[Path], bool]) -> None:
-        self._has_running_bg = checker
 
     def _worktree_path(self, name: str) -> Path:
         path = (self.worktrees_dir / name).resolve()
@@ -241,7 +234,7 @@ class WorktreeManager:
                     f"Error: Worktree '{name}' is still in use by "
                     f"{', '.join(sorted(leased))}; wait for the turn to end"
                 )
-            if self._has_running_bg(path):
+            if self.background.has_running_in_cwd(path):
                 return (
                     f"Error: Worktree '{name}' has a running background command; "
                     "wait for it to finish"

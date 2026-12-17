@@ -18,7 +18,7 @@ ToolResultBlock(tool_use_id: str, content: str, is_error: bool = False)
 
 Message(role="user" | "assistant", content=str | list[ContentBlock], reasoning_content=None)
 ToolDefinition(name, description, input_schema)
-LLMRequest(model, messages, system, tools, max_tokens, temperature, json_schema)
+LLMRequest(model, messages, max_tokens, system, tools, temperature, json_schema)
 LLMResponse(content, stop_reason, usage, model, reasoning_content)
 ```
 
@@ -32,7 +32,7 @@ LLMResponse(content, stop_reason, usage, model, reasoning_content)
 | `ProviderAuthError` | 缺少 Key 或 HTTP `401` / `403` | 立即终止并给出清晰提示，不盲目重试 |
 | `HeadlessCLIError` | `agy` / `codex` 二进制缺失、超时或非零退出 | 透传 stderr 诊断信息 |
 
-> **零外部 SDK 依赖**：所有 HTTP 适配器复用 `cc_rebuild/llm/base.py` 中的 `http_post_json()`（基于 Python 标准库 `urllib.request`）。这不仅消灭了 SDK 版本兼容与隐式重试干扰，也让单元测试可以通过注入 `transport` 回调精确断言每一字节的 wire payload。
+> **零外部 SDK 依赖**：所有 HTTP 适配器复用 `cc_rebuild/llm/base.py` 中的 `http_post_json()`（基于 Python 标准库 `urllib.request`）。测试通过 `unittest.mock.patch` 在 HTTP 调用处模拟响应，检查请求地址、请求头与消息内容。
 
 ---
 
@@ -126,6 +126,6 @@ AgentHarness 执行本地工具、触发 Hooks/权限，把 tool_result 送入�
 
 1. 在 `cc_rebuild/llm/` 新建文件，继承 `LLMProvider` 并实现 `complete(request: LLMRequest) -> LLMResponse`；
 2. 将错误映射为 `RateLimitError` / `OverloadedError` / `PromptTooLongError`（即可自动享受 `recovery.py` 与应急压缩）；
-3. 在 `cc_rebuild/llm/factory.py` 的 `PROVIDER_ALIASES`、`DEFAULT_MODELS` 和 `create_provider()` 中注册名称。
+3. 在 `cc_rebuild/llm/factory.py` 的 `PROVIDERS` 中登记默认模型和别名，在 `create_provider(name, config)` 中读取专用设置并创建适配器。
 
 主循环、压缩器、记忆系统、队友线程、Workflow 和 Goal Loop **一行代码都无需改动**。

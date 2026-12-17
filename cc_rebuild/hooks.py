@@ -7,12 +7,12 @@ Lead agent, one-shot subagents, and persistent teammates.
 
 from __future__ import annotations
 
-import re
 import threading
 from pathlib import Path
 from typing import Any, Callable
 
 from .console import ConsoleBroker
+from .mcp import MCPManager
 from .llm.types import Message, ToolResultBlock, ToolUseBlock
 
 DENY_LIST: tuple[str, ...] = (
@@ -23,14 +23,6 @@ DENY_LIST: tuple[str, ...] = (
     "mkfs",
     "dd if=",
 )
-
-DESTRUCTIVE_COMMAND_WORD = re.compile(
-    r"(?i)(?:^|[;&|()\n])\s*(?:rm|del)(?=\s|$|[;&|()])"
-)
-
-
-def contains_destructive_command(command: str) -> bool:
-    return bool(DESTRUCTIVE_COMMAND_WORD.search(command))
 
 
 class HookManager:
@@ -72,16 +64,14 @@ class PermissionPolicy:
         workdir: Path,
         console: ConsoleBroker,
         *,
-        interactive: bool = True,
-        mcp_policy_lookup: Callable[[str], str] | None = None,
+        interactive: bool,
+        mcp: MCPManager,
     ):
+        """绑定当前会话的工作区、终端与 MCP 授权策略。"""
         self.workdir = workdir.resolve()
         self.console = console
         self.interactive = interactive
-        self._mcp_policy_lookup = mcp_policy_lookup or (lambda _name: "confirm")
-
-    def set_mcp_policy_lookup(self, lookup: Callable[[str], str]) -> None:
-        self._mcp_policy_lookup = lookup
+        self.mcp = mcp
 
     def check(self, block: ToolUseBlock) -> str | None:
         if block.name == "bash":
@@ -114,7 +104,7 @@ class PermissionPolicy:
 
         if (
             block.name.startswith("mcp__")
-            and self._mcp_policy_lookup(block.name) != "allow"
+            and self.mcp.policy_for(block.name) != "allow"
         ):
             if not self.interactive:
                 return (

@@ -13,7 +13,7 @@ OpenAI's `/v1/chat/completions` protocol:
 from __future__ import annotations
 
 import json
-from typing import Any, Callable
+from typing import Any
 
 from .base import LLMProvider, http_post_json
 from .types import (
@@ -45,20 +45,19 @@ def _parse_json_arguments(raw_args: Any) -> dict[str, Any]:
 
 
 class OpenAIProvider(LLMProvider):
+    """处理 OpenAI Chat Completions 请求与响应。"""
+
     name = "openai"
 
     def __init__(
         self,
-        api_key: str | None = None,
-        base_url: str | None = None,
-        timeout: float = 120.0,
-        transport: Callable[..., dict[str, Any]] | None = None,
+        api_key: str | None,
+        base_url: str | None,
         use_json_schema_response_format: bool = True,
     ):
+        """配置接口地址、认证和请求选项。"""
         self.api_key = (api_key or "").strip()
         self.base_url = (base_url or DEFAULT_OPENAI_BASE_URL).rstrip("/")
-        self.timeout = timeout
-        self._transport = transport or http_post_json
         self.use_json_schema_response_format = use_json_schema_response_format
 
     def _completions_url(self) -> str:
@@ -230,12 +229,11 @@ class OpenAIProvider(LLMProvider):
             )
         headers = {"Authorization": f"Bearer {self.api_key}"}
         payload = self.build_payload(request)
-        data = self._transport(
+        data = http_post_json(
             self._completions_url(),
             headers,
             payload,
             provider=self.name,
-            timeout=self.timeout,
         )
         if "error" in data and "choices" not in data:
             raise LLMError(f"[{self.name}] API error: {data['error']}")

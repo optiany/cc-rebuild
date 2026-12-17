@@ -13,17 +13,48 @@
 3. **功能未真正三合一**：`s16` 挂接在 `s15` 上，`s17` 则是基于 `s04` 独立重写的极简版本，导致 `s15` 的后台任务/团队/压缩/MCP 与 `s16` 的 Workflow、`s17` 的 Goal Loop 并没有真正运行在同一个循环里。
 4. **多实例与测试困难**：由于依赖进程级全局变量，无法在同一个进程内并行实例化多个独立工作区的 Harness。
 
-### `cc-rebuild` 的核心重构原则
+### 从启动配置到一次模型请求
 
-- **显式依赖注入（Dependency Injection）**：所有状态全部收归 `AgentHarness` 及其子系统实例；测试时只需传入临时目录 `workdir` 与 `MockLLMProvider`，零副作用、毫秒级跑完。
-- **单一事实来源（Canonical IR）**：所有业务子系统只读写 `cc_rebuild/llm/types.py` 定义的 `Message` / `ContentBlock` / `LLMRequest` / `LLMResponse`，彻底隔离厂商协议。
-- **统一循环骨架**：`s15` 的工具与异步事件、`s16` 的 `Workflow` 工具、`s17` 的 `GoalController` 全部沿着同一条主循环自然衔接。
+在仓库根目录的 Bash 中启动离线交互会话。
+
+```bash
+python3 -m cc_rebuild -p mock --max-turns 5
+```
+
+`argparse` 使用 `argument_default=argparse.SUPPRESS`。CLI 取走工作目录和位置参数后，剩余的 `options` 只有 `{"provider": "mock", "max_turns": 5}`。如果没有写 `--max-turns`，字典里就没有这个键，环境变量才有机会提供值。
+
+`RuntimeConfig.from_env(workdir, options)` 按以下顺序合并配置。
+
+1. `load_environment()` 先读仓库 `.env`，然后用工作目录 `.env` 和系统环境变量依次覆盖同名键。两个目录相同时只读一次。这个字典属于本次启动，文件里的变量不会自动导出给 Shell 子进程。
+2. `ENV_FIELDS` 对应环境变量名、Python 字段名和类型转换函数。先保留显式 CLI 选项，再从环境补齐缺失字段。CLI 切换供应商时，跳过原供应商的 `MODEL_ID` 和 `FALLBACK_MODEL_ID`。别名 `ds` 和 `deepseek` 视为同一供应商。
+3. `RuntimeConfig` 为剩余字段提供默认值，`__post_init__()` 规范化模型名与轮数。命令行和环境中的 0 都代表无限制，负数会报错。
+4. `AgentHarness(config)` 创建共享的 `ModelSession`。工厂只读取本次选定服务需要的专用参数。
+
+### 数据由谁持有，何时改变
+
+| 数据结构 | 作用范围 | 示例 |
+|---|---|---|
+| `RuntimeConfig` | 一次启动 | 工作目录、启动模型、轮数与重试限制 |
+| `ModelSession` | 一次会话 | 当前 Provider 实例、模型名称、备用模型 |
+| `RecoveryState` | 一次用户提交或后台唤醒 | 当前尝试的模型、截断恢复次数 |
+| `PromptContext` | 一轮模型调用 | 工具定义、目标、记忆和 MCP 连接 |
+| `LLMRequest` | 一次尝试 | 模型、消息、系统提示词、工具、输出上限 |
+| `TurnResult` | 一次提交的返回值 | 最终文本、状态、原因 |
+
+在终端中输入 `/provider mock lesson`，接着输入 `hello`。第一条由 `commands.handle_input()` 处理，改变 `session.model` 并直接返回。第二条经过模型，回复中会出现 `[mock:lesson]`。启动配置中的 `config.model` 仍是启动时的值。
+
+记忆、压缩、子 Agent、队友及工作流持有同一个会话对象。独立评估服务持有自己的会话。只指定评估模型名时，评估器共享服务并在构造请求时使用指定的模型名。请求过载时，临时降级只改变本次查询的 `RecoveryState`。
 
 ---
 
 ## 2. 完整生命周期与主循环流转
 
-每一次用户提问（或异步事件唤醒）都会经过 `AgentHarness.run_loop()`，其完整执行路径如下：
+单次提问和交互输入都经过 `harness.submit(text)`。普通文本和新目标进入 `run_loop()`，后台事件也能唤醒同一个循环。`_run_turns()` 负责跨轮次决策，每轮按需执行以下工作。
+
+- 工具池合并本地工具与动态 MCP 工具。`_call_llm()` 用这份列表构造 `PromptContext` 和 `LLMRequest`，模型看到的工具名称与实际可调用的工具保持一致。
+- `call_with_retry()` 复用本轮系统提示词，每次重试重新构造请求，使用当前尝试的模型。
+- 有工具调用时，`_execute_tools()` 收集整批结果并写回消息历史。模型停止调用工具后，目标评估器决定继续还是结束。
+- 独立的工作流演示和使用 `mock` 的会话由 `MockAgentRunner` 生成离线结果。其他会话中的工作流使用本次运行开始时的主模型。
 
 ```mermaid
 flowchart TD
@@ -39,8 +70,8 @@ flowchart TD
     I --> J["5. call_with_retry -> provider.complete()"]
 
     J -- "PromptTooLongError (首次)" --> K["reactive_compact() 应急压缩"] --> E
-    J -- "其他错误" --> L["restore_cron_jobs() 回滚未确认定时任务<br/>释放租约并返回错误"]
-    J -- "成功" --> M["acknowledge_cron_jobs() 确认投递<br/>累计 total_tokens"]
+    J -- "其他错误" --> L["cron.restore() 回滚未确认定时任务<br/>释放租约并返回错误"]
+    J -- "成功" --> M["cron.acknowledge() 确认投递<br/>累计 total_tokens"]
 
     M --> N{"stop_reason == max_tokens?"}
     N -- "首次截断" --> O["max_tokens 8000 -> 16000 重试"] --> E
@@ -49,7 +80,7 @@ flowchart TD
     N -- 正常 --> Q["追加 assistant Message"]
     Q --> R{"包含 ToolUseBlock?"}
 
-    R -- 是 --> S["遍历 ToolUseBlock:<br/>compact / PreToolUse 权限 / 后台 bash / 工具执行 / PostToolUse"]
+    R -- 是 --> S["遍历 ToolUseBlock<br/>PreToolUse 权限 / 后台 bash / 工具执行 / PostToolUse"]
     S --> T["打包 tool_result + 新到达的后台通知为 user Message"]
     T --> U{"收到 compact 请求?"}
     U -- 是 --> V["compact_history() 生成摘要"] --> E
@@ -70,6 +101,7 @@ cc-rebuild/
 │   ├── __init__.py
 │   ├── __main__.py           # `python3 -m cc_rebuild` 入口
 │   ├── cli.py                # CLI 参数解析、REPL、workflow demo/resume、providers 列表
+│   ├── commands.py           # 会话命令与 TurnResult
 │   ├── config.py             # RuntimeConfig + 零依赖 .env 加载器
 │   ├── console.py            # ConsoleBroker（串行化 REPL 输入、权限询问与后台打印）
 │   ├── harness.py            # AgentHarness：统一编排中心 + 异步事件唤醒循环
@@ -90,6 +122,9 @@ cc-rebuild/
 │   ├── goal.py               # s17 GoalController + PromptGoalEvaluator 独立验收闸门
 │   ├── tools/
 │   │   ├── __init__.py
+│   │   ├── definitions.py    # 模型可见的工具名称、说明与输入参数
+│   │   ├── builtin.py        # 主会话内置工具注册
+│   │   ├── execution.py      # 权限检查、调用与工具结果
 │   │   ├── base.py           # ProcessManager、safe_path、基础 5 工具、TodoStore
 │   │   └── pool.py           # ToolPool：合并 27 个内置工具 + 动态 MCP 工具
 │   └── llm/
@@ -103,9 +138,10 @@ cc-rebuild/
 │       ├── agy.py            # Antigravity CLI 无头模式适配器 (`agy -p`)
 │       ├── codex.py          # Codex CLI 无头模式适配器 (`codex exec`)
 │       ├── mock.py           # 离线确定性 MockLLMProvider
+│       ├── session.py        # 当前模型与会话切换
 │       └── factory.py        # Provider 注册表、别名解析与工厂函数
 ├── skills/                   # 内置可加载技能库（agent-builder, code-review, mcp-builder, pdf）
-├── tests/                    # 覆盖所有适配器、子系统与端到端融合的 20 项自动化测试
+├── tests/                    # 适配器、子系统、配置和主循环的离线测试
 └── docs/                     # 4 篇架构与源码深度解读文档
 ```
 

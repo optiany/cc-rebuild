@@ -9,7 +9,7 @@ Also works with any Anthropic-compatible gateway (MiniMax, GLM, Kimi, DeepSeek
 from __future__ import annotations
 
 import json
-from typing import Any, Callable
+from typing import Any
 
 from .base import LLMProvider, http_post_json
 from .types import (
@@ -31,24 +31,23 @@ DEFAULT_ANTHROPIC_VERSION = "2023-06-01"
 
 
 class AnthropicProvider(LLMProvider):
+    """处理 Anthropic Messages 请求与响应。"""
+
     name = "anthropic"
 
     def __init__(
         self,
-        api_key: str | None = None,
-        base_url: str | None = None,
-        api_version: str = DEFAULT_ANTHROPIC_VERSION,
-        timeout: float = 120.0,
-        transport: Callable[..., dict[str, Any]] | None = None,
+        api_key: str | None,
+        base_url: str | None,
+        api_version: str,
         *,
-        auth_token: str | None = None,
+        auth_token: str | None,
     ):
+        """配置接口地址、认证和请求选项。"""
         self.auth_token = (auth_token or "").strip()
         self.api_key = (api_key or "").strip()
         self.base_url = (base_url or DEFAULT_ANTHROPIC_BASE_URL).rstrip("/")
         self.api_version = api_version
-        self.timeout = timeout
-        self._transport = transport or http_post_json
 
     def _messages_url(self) -> str:
         if self.base_url.endswith("/v1/messages"):
@@ -178,12 +177,11 @@ class AnthropicProvider(LLMProvider):
         else:
             raise ProviderAuthError(f"[{self.name}] {self.name.upper()}_API_KEY is not set.")
         payload = self.build_payload(request)
-        data = self._transport(
+        data = http_post_json(
             self._messages_url(),
             headers,
             payload,
             provider=self.name,
-            timeout=self.timeout,
         )
         if "error" in data and "content" not in data:
             raise LLMError(f"[{self.name}] API error: {data['error']}")

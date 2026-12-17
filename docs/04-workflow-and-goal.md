@@ -91,7 +91,7 @@ if not response.has_tool_use:
 - **跨 Provider 异构验收**：得益于解耦的 `LLMProvider` 层，你可以在 `.env` 中自由混搭干活模型与验收模型！例如：
   - 主 Worker 用 `codex`（或 `deepseek-v4-pro`、`agy`）大步写代码；
   - `GOAL_EVALUATOR_PROVIDER=anthropic` + `GOAL_EVALUATOR_MODEL_ID=claude-haiku-5-5` 用轻量高速模型做独立裁判！
-- **状态恢复**：`GoalController.restore(evaluator, events)` 支持从持久化的 `goal_status` 事件流重建未完成的目标状态，已达成/已失败/已清除的历史目标不会被误拉起。
+- **状态恢复**：`GoalController.restore(evaluator, events, block_cap)` 支持从调用方提供的 `goal_status` 事件流重建未完成的目标状态，已达成/已失败/已清除的历史目标不会被误拉起。
 
 ---
 

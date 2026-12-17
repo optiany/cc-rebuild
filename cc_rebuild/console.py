@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import threading
-from typing import Callable
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .commands import TurnResult
 
 try:
     import readline
@@ -21,26 +25,22 @@ DEFAULT_READLINE_PROMPT = "\001\033[36m\002cc >> \001\033[0m\002"
 class ConsoleBroker:
     """Serialize REPL prompts, permission questions, and background prints."""
 
-    def __init__(
-        self,
-        display_prompt: str = DEFAULT_PROMPT,
-        readline_prompt: str = DEFAULT_READLINE_PROMPT,
-        reader: Callable[[str], str] | None = None,
-    ):
+    def __init__(self):
+        """在终端提问时串行读取输入。"""
         self._lock = threading.Lock()
-        self.reader = reader
-        self.display_prompt = display_prompt
-        self.readline_prompt = readline_prompt
         self.cli_active = False
 
-    def set_prompt(self, display_prompt: str, readline_prompt: str) -> None:
-        self.display_prompt = display_prompt
-        self.readline_prompt = readline_prompt
-
-    def ask(self, prompt: str | None = None) -> str:
+    def ask(self, prompt: str = DEFAULT_READLINE_PROMPT) -> str:
+        """读取一行命令或权限确认。"""
         with self._lock:
-            active_prompt = self.readline_prompt if prompt is None else prompt
-            return (self.reader or input)(active_prompt)
+            return input(prompt)
+
+    def show_result(self, result: TurnResult) -> None:
+        """单次命令、交互和后台唤醒共用同一套结果展示规则。"""
+        if result.text:
+            self.emit(result.text)
+        if result.reason and result.reason not in result.text:
+            self.emit(f"[{result.status}] {result.reason}")
 
     def emit(self, text: str) -> None:
         """Print cleanly even when called from a background thread during REPL input."""
@@ -54,4 +54,4 @@ class ConsoleBroker:
             except Exception:
                 line = ""
         print(f"\r\033[K{text}")
-        print(self.display_prompt + line, end="", flush=True)
+        print(DEFAULT_PROMPT + line, end="", flush=True)

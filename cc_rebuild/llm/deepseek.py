@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any
 
-from .anthropic import AnthropicProvider
+from .anthropic import AnthropicProvider, DEFAULT_ANTHROPIC_VERSION
 from .openai import OpenAIProvider
 from .types import LLMRequest, LLMResponse, Message
 
@@ -19,6 +19,8 @@ def _apply_thinking(payload: dict[str, Any], thinking: str) -> None:
 
 
 class _DeepSeekMessages(AnthropicProvider):
+    """在 Anthropic Messages 请求中加入 DeepSeek 思考选项。"""
+
     name = "deepseek"
 
     def __init__(self, *, thinking: str, **kwargs: Any):
@@ -32,20 +34,21 @@ class _DeepSeekMessages(AnthropicProvider):
 
 
 class DeepSeekProvider(OpenAIProvider):
+    """根据配置选择 DeepSeek 的 OpenAI 或 Anthropic 协议。"""
+
     name = "deepseek"
 
     def __init__(
         self,
-        api_key: str | None = None,
-        base_url: str | None = None,
-        protocol: str = "openai",
-        timeout: float = 120.0,
-        transport: Callable[..., dict[str, Any]] | None = None,
+        api_key: str | None,
+        base_url: str | None,
+        protocol: str,
         *,
-        thinking: str = "enabled",
+        thinking: str,
     ):
-        self.protocol = protocol.strip().lower() or "openai"
-        self.thinking = thinking.strip().lower() or "enabled"
+        """配置接口地址、认证和请求选项。"""
+        self.protocol = protocol.strip().lower()
+        self.thinking = thinking.strip().lower()
         if self.protocol not in ("openai", "anthropic"):
             raise ValueError("DEEPSEEK_PROTOCOL must be openai or anthropic")
         if self.thinking not in ("enabled", "disabled"):
@@ -61,15 +64,14 @@ class DeepSeekProvider(OpenAIProvider):
         super().__init__(
             api_key=api_key,
             base_url=base,
-            timeout=timeout,
-            transport=transport,
             use_json_schema_response_format=False,
         )
         self._anthropic_delegate = None
         if self.protocol == "anthropic":
             self._anthropic_delegate = _DeepSeekMessages(
-                api_key=api_key, base_url=base, timeout=timeout,
-                transport=transport, thinking=self.thinking,
+                api_key=api_key, base_url=base, auth_token=None,
+                api_version=DEFAULT_ANTHROPIC_VERSION,
+                thinking=self.thinking,
             )
 
     def _encode_single_message(self, msg: Message) -> list[dict[str, Any]]:

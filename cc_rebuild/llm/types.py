@@ -230,11 +230,13 @@ class Usage:
 
 @dataclass
 class LLMRequest:
+    """一次实际发给模型的请求。调用方按任务类型选择输出上限。"""
+
     model: str
     messages: list[Message]
+    max_tokens: int
     system: str = ""
     tools: list[ToolDefinition] = field(default_factory=list)
-    max_tokens: int = 8000
     temperature: float | None = None
     json_schema: dict[str, Any] | None = None
 

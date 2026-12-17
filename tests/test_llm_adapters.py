@@ -60,7 +60,7 @@ class TestLLMProviderAdapters(unittest.TestCase):
     def test_anthropic_adapter_roundtrip(self) -> None:
         captured: dict = {}
 
-        def fake_transport(url, headers, payload, *, provider, timeout):
+        def fake_transport(url, headers, payload, *, provider):
             captured["url"] = url
             captured["headers"] = headers
             captured["payload"] = payload
@@ -79,11 +79,10 @@ class TestLLMProviderAdapters(unittest.TestCase):
                 "usage": {"input_tokens": 120, "output_tokens": 45},
             }
 
-        provider = AnthropicProvider(
-            api_key="sk-ant-test",
-            base_url="https://api.anthropic.com",
-            transport=fake_transport,
-        )
+        self.enterContext(patch("cc_rebuild.llm.anthropic.http_post_json", fake_transport))
+        provider = create_provider("anthropic", RuntimeConfig(Path.cwd(), env={
+            "ANTHROPIC_API_KEY": "sk-ant-test", "ANTHROPIC_BASE_URL": "https://api.anthropic.com",
+        }))
         req = LLMRequest(
             model="claude-opus-5-5",
             system="You are helpful.",
@@ -106,7 +105,7 @@ class TestLLMProviderAdapters(unittest.TestCase):
     def test_openai_adapter_tool_results_and_trailing_notification(self) -> None:
         captured: dict = {}
 
-        def fake_transport(url, headers, payload, *, provider, timeout):
+        def fake_transport(url, headers, payload, *, provider):
             captured["url"] = url
             captured["headers"] = headers
             captured["payload"] = payload
@@ -134,7 +133,8 @@ class TestLLMProviderAdapters(unittest.TestCase):
                 "usage": {"prompt_tokens": 80, "completion_tokens": 20},
             }
 
-        provider = OpenAIProvider(api_key="sk-oai-test", transport=fake_transport)
+        self.enterContext(patch("cc_rebuild.llm.openai.http_post_json", fake_transport))
+        provider = create_provider("openai", RuntimeConfig(Path.cwd(), env={"OPENAI_API_KEY": "sk-oai-test"}))
         messages = [
             Message.user("Inspect"),
             Message.assistant(
@@ -157,6 +157,7 @@ class TestLLMProviderAdapters(unittest.TestCase):
                 system="Sys prompt",
                 messages=messages,
                 tools=[SAMPLE_TOOL],
+                max_tokens=1024,
             )
         )
 
@@ -174,7 +175,7 @@ class TestLLMProviderAdapters(unittest.TestCase):
     def test_deepseek_preserves_all_reasoning_with_tools(self) -> None:
         captured: dict = {}
 
-        def fake_transport(url, headers, payload, *, provider, timeout):
+        def fake_transport(url, headers, payload, *, provider):
             captured["url"] = url
             captured["payload"] = payload
             return {
@@ -192,7 +193,8 @@ class TestLLMProviderAdapters(unittest.TestCase):
                 "usage": {"prompt_tokens": 50, "completion_tokens": 30},
             }
 
-        provider = DeepSeekProvider(api_key="sk-ds-test", transport=fake_transport)
+        self.enterContext(patch("cc_rebuild.llm.openai.http_post_json", fake_transport))
+        provider = create_provider("deepseek", RuntimeConfig(Path.cwd(), env={"DEEPSEEK_API_KEY": "sk-ds-test"}))
         messages = [
             Message.user("Turn 1"),
             Message.assistant([TextBlock("Resp 1")], reasoning_content="old thought"),
@@ -208,6 +210,7 @@ class TestLLMProviderAdapters(unittest.TestCase):
                 model="deepseek-v4-pro",
                 messages=messages,
                 tools=[SAMPLE_TOOL],
+                max_tokens=1024,
                 temperature=0.7,
             )
         )
@@ -247,15 +250,15 @@ class TestLLMProviderAdapters(unittest.TestCase):
                 stdout = json.dumps({"result": "Native agy completed edits."})
             return ProcessResult(returncode=0, stdout=stdout, stderr="")
 
-        emulated = AgyHeadlessProvider(
-            binary="agy", workdir=Path("/tmp"), tool_mode="emulated", effort="medium", runner=fake_runner
-        )
+        self.enterContext(patch("cc_rebuild.llm.agy.run_process", fake_runner))
+        emulated = create_provider("agy", RuntimeConfig(Path("/tmp"), env={"AGY_EFFORT": "medium"}))
         resp = emulated.complete(
             LLMRequest(
                 model="gemini-4-neon-medium",
                 system="Sys",
                 messages=[Message.user("Read pyproject")],
                 tools=[SAMPLE_TOOL],
+                max_tokens=1024,
             )
         )
         self.assertIn("-p", calls[0])
@@ -267,14 +270,13 @@ class TestLLMProviderAdapters(unittest.TestCase):
         self.assertEqual(resp.tool_uses[0].input, {"path": "pyproject.toml"})
         self.assertEqual(resp.usage.total_tokens, 260)
 
-        native = AgyHeadlessProvider(
-            binary="agy", workdir=Path("/tmp"), tool_mode="native", native_mode="accept-edits", runner=fake_runner
-        )
+        native = create_provider("agy", RuntimeConfig(Path("/tmp"), headless_tool_mode="native", env={}))
         resp_native = native.complete(
             LLMRequest(
                 model="default",
                 messages=[Message.user("Fix bug")],
                 tools=[SAMPLE_TOOL],
+                max_tokens=1024,
             )
         )
         self.assertEqual(calls[1][calls[1].index("--mode") + 1], "accept-edits")
@@ -320,15 +322,15 @@ class TestLLMProviderAdapters(unittest.TestCase):
             )
             return ProcessResult(returncode=0, stdout=jsonl, stderr="")
 
-        provider = CodexHeadlessProvider(
-            binary="codex", workdir=Path("/tmp"), tool_mode="emulated", runner=fake_runner
-        )
+        self.enterContext(patch("cc_rebuild.llm.codex.run_process", fake_runner))
+        provider = create_provider("codex", RuntimeConfig(Path("/tmp"), env={}))
         resp = provider.complete(
             LLMRequest(
                 model="gpt-6.3-astra",
                 system="Coding agent",
                 messages=[Message.user("Check README")],
                 tools=[SAMPLE_TOOL],
+                max_tokens=1024,
             )
         )
         self.assertEqual(captured["argv"][:3], ["codex", "exec", "--json"])
@@ -344,23 +346,24 @@ class TestLLMProviderAdapters(unittest.TestCase):
         self.assertEqual(resp.usage.total_tokens, 190)
 
     @patch.dict("os.environ", clear=True)
-    def test_default_provider(self) -> None:
-        for config in (RuntimeConfig(Path.cwd()), RuntimeConfig.from_env(load_env=False)):
+    @patch("cc_rebuild.config.read_dotenv", return_value={})
+    def test_default_provider(self, _read) -> None:
+        for config in (RuntimeConfig(Path.cwd()), RuntimeConfig.from_env(Path.cwd(), {})):
             self.assertEqual(config.provider, "deepseek")
             self.assertEqual(config.model, "deepseek-flash")
-            provider = create_provider(config.provider)
+            provider = create_provider(config.provider, config)
             self.assertIsInstance(provider, DeepSeekProvider)
             self.assertEqual(provider.protocol, "openai")
 
+    @patch.dict("os.environ", clear=True)
     def test_factory_aliases(self) -> None:
-        for name in ("anthropic", "openai"):
-            self.assertEqual(create_provider(name, env={}).name, name)
-        self.assertIsInstance(create_provider("anthropic", env={}), AnthropicProvider)
-        self.assertIsInstance(create_provider("openai", env={}), OpenAIProvider)
-        self.assertIsInstance(create_provider("deepseek", env={}), DeepSeekProvider)
-        self.assertIsInstance(create_provider("ds", env={}), DeepSeekProvider)
-        self.assertIsInstance(create_provider("agy", env={}), AgyHeadlessProvider)
-        self.assertIsInstance(create_provider("codex", env={}), CodexHeadlessProvider)
+        for name, adapter in [
+            ("anthropic", AnthropicProvider), ("openai", OpenAIProvider),
+            ("deepseek", DeepSeekProvider), ("ds", DeepSeekProvider),
+            ("agy", AgyHeadlessProvider), ("codex", CodexHeadlessProvider),
+        ]:
+            config = RuntimeConfig(Path.cwd(), provider=name)
+            self.assertIsInstance(create_provider(config.provider, config), adapter)
 
 
 if __name__ == "__main__":

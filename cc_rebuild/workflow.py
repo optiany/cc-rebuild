@@ -21,7 +21,8 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from .llm.base import LLMProvider
-from .llm.types import LLMRequest, Message, ToolDefinition
+from .llm.session import ModelSession
+from .llm.types import LLMRequest, Message
 
 AGENT_CAP = 1000
 CONCURRENCY = 8
@@ -388,7 +389,7 @@ class ExecutionState:
         self,
         task: LocalWorkflowTask,
         journal: WorkflowJournal,
-        runner: Any,
+        runner: MockAgentRunner | ProviderAgentRunner,
         budget: Budget,
         args: dict[str, Any],
         workflows: dict[str, tuple[dict[str, Any], Callable[..., Awaitable[Any]]]],
@@ -622,39 +623,18 @@ async def review_changes_workflow(ctx: ExecutionState, args: dict[str, Any]) -> 
     return {"confirmed": confirmed}
 
 
-WORKFLOW_TOOL_DEFINITION = ToolDefinition(
-    name="Workflow",
-    description=(
-        "Run a saved host workflow by name (e.g. 'review-changes'). "
-        "Pass input in args and optionally resume_from_run_id to reuse cached steps."
-    ),
-    input_schema={
-        "type": "object",
-        "properties": {
-            "name": {"type": "string"},
-            "args": {"type": "object"},
-            "resume_from_run_id": {"type": "string"},
-        },
-        "required": ["name"],
-        "additionalProperties": False,
-    },
-)
-
-
-# -- Instance-Scoped Workflow Runtime --
-
-
 class WorkflowRuntime:
     """Host-owned workflow registry, run lock manager, and journaled executor."""
 
     def __init__(
         self,
-        store_dir: Path,
-        runner_factory: Callable[[], Any] | None = None,
+        workdir: Path,
+        session: ModelSession | None,
         settings: dict[str, Any] | None = None,
     ):
-        self.store_dir = store_dir.resolve()
-        self.runner_factory: Callable[[], Any] = runner_factory or MockAgentRunner
+        """独立演示离线运行，Agent 内的工作流跟随会话模型。"""
+        self.store_dir = (workdir / ".workflows").resolve()
+        self.session = session
         self.settings: dict[str, Any] = dict(settings or {})
         self.workflows: dict[
             str, tuple[dict[str, Any], Callable[[ExecutionState, dict[str, Any]], Awaitable[Any]]]
@@ -761,7 +741,6 @@ class WorkflowRuntime:
         *,
         args: dict[str, Any] | None = None,
         resume_from_run_id: str | None = None,
-        runner_override: Any | None = None,
     ) -> dict[str, Any]:
         validate_meta(meta)
         check_permission(meta, self.settings)
@@ -823,11 +802,11 @@ class WorkflowRuntime:
             )
 
             try:
-                runner = (
-                    runner_override
-                    if runner_override is not None
-                    else self.runner_factory()
-                )
+                # 每次运行固定一个模型，后续切换只影响新工作流。
+                if self.session is None or self.session.provider.name == "mock":
+                    runner = MockAgentRunner()
+                else:
+                    runner = ProviderAgentRunner(self.session.provider, self.session.model)
                 ctx = ExecutionState(
                     task,
                     journal,
@@ -873,8 +852,6 @@ class WorkflowRuntime:
         name: str,
         args: dict[str, Any] | None = None,
         resume_from_run_id: str | None = None,
-        *,
-        runner_override: Any | None = None,
     ) -> dict[str, Any]:
         if not isinstance(name, str):
             raise WorkflowInputError("workflow name must be a string")
@@ -888,7 +865,6 @@ class WorkflowRuntime:
             script_fn,
             args=args,
             resume_from_run_id=resume_from_run_id,
-            runner_override=runner_override,
         )
 
     def run_workflow_sync(
@@ -927,7 +903,6 @@ class WorkflowRuntime:
             name="review-changes",
             args={"budget": None, "changes": DEMO_CHANGES},
             resume_from_run_id=resume_id,
-            runner_override=MockAgentRunner(),
         )
         print("\nresult:")
         for finding in out["result"].get("confirmed", []):

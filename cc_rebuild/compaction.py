@@ -19,29 +19,22 @@ import re
 import time
 from pathlib import Path
 
-from .llm.base import LLMProvider
+from .config import RuntimeConfig
+from .llm.session import ModelSession
 from .llm.types import LLMRequest, Message, ToolResultBlock
 
 
 class ContextCompactor:
-    def __init__(
-        self,
-        provider: LLMProvider,
-        model: str,
-        transcript_dir: Path,
-        tool_results_dir: Path,
-        *,
-        context_limit: int = 50000,
-        keep_recent_tool_results: int = 3,
-        persist_threshold: int = 30000,
-    ):
-        self.provider = provider
-        self.model = model
-        self.transcript_dir = transcript_dir.resolve()
-        self.tool_results_dir = tool_results_dir.resolve()
-        self.context_limit = context_limit
-        self.keep_recent_tool_results = keep_recent_tool_results
-        self.persist_threshold = persist_threshold
+    """按配置控制历史大小，使用会话模型生成摘要。"""
+
+    def __init__(self, session: ModelSession, config: RuntimeConfig):
+        """所有压缩阈值来自同一份启动配置。"""
+        self.session = session
+        self.transcript_dir = (config.workdir / ".transcripts").resolve()
+        self.tool_results_dir = (config.workdir / ".task_outputs" / "tool-results").resolve()
+        self.context_limit = config.context_limit
+        self.keep_recent_tool_results = config.keep_recent_tool_results
+        self.persist_threshold = config.persist_threshold
 
     @staticmethod
     def estimate_size(messages: list[Message]) -> int:
@@ -256,9 +249,9 @@ class ContextCompactor:
             "Preserve the current goal, key findings, changed files, remaining work, "
             "and user constraints."
         )
-        response = self.provider.complete(
+        response = self.session.provider.complete(
             LLMRequest(
-                model=self.model,
+                model=self.session.model,
                 system=handoff_system,
                 messages=[Message.user(conversation)],
                 max_tokens=2000,

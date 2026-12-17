@@ -2,31 +2,38 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
 
+from .llm.types import ToolDefinition
 from .skills import SkillRegistry
 
 
+@dataclass(frozen=True)
+class PromptContext:
+    """一轮请求的动态信息，与同次发送的工具列表保持一致。"""
+
+    tools: list[ToolDefinition]
+    memory_catalog: str
+    memories: str
+    connected_mcp: list[str]
+    active_goal: str | None
+
+
 class PromptAssembler:
+    """将固定行为约束、技能目录与当前上下文组合为系统提示词。"""
+
     def __init__(self, workdir: Path, skills: SkillRegistry):
         self.workdir = workdir.resolve()
         self.skills = skills
 
-    def assemble(self, context: dict[str, Any]) -> str:
+    def assemble(self, context: PromptContext) -> str:
+        """只展示这一轮真实可用的工具。"""
         sections = [
             "You are a coding agent. Act, don't explain.",
-            (
-                "Available tools: bash, read_file, write_file, edit_file, glob, "
-                "todo_write, task, load_skill, compact, Workflow, "
-                "create_task, update_task, list_tasks, get_task, claim_task, "
-                "complete_task, schedule_cron, list_crons, cancel_cron, "
-                "spawn_teammate, list_teammates, send_message, "
-                "request_shutdown, request_plan, review_plan, "
-                "create_worktree, connect_mcp. "
-                "MCP tools are prefixed mcp__{server}__{tool}."
-            ),
+            f"Available tools: {', '.join(tool.name for tool in context.tools)}. "
+            "MCP tools are prefixed mcp__{server}__{tool}.",
             (
                 "Create all task nodes first. Only after create_task returns "
                 "runtime-generated IDs, use update_task with those exact IDs to add "
@@ -62,9 +69,9 @@ class PromptAssembler:
             ),
         ]
 
-        if context.get("active_goal"):
+        if context.active_goal:
             sections.append(
-                f"Active session goal: {context['active_goal']}\n"
+                f"Active session goal: {context.active_goal}\n"
                 "After running verification commands, report concrete commands and "
                 "outputs in the conversation so an independent evaluator can verify completion."
             )
@@ -77,11 +84,11 @@ class PromptAssembler:
             + self.skills.list_catalog()
             + "\nUse load_skill(name) when a skill is relevant."
         )
-        if context.get("memory_catalog"):
-            sections.append(f"Memory catalog:\n{context['memory_catalog']}")
-        if context.get("memories"):
-            sections.append(f"Relevant memory records:\n{context['memories']}")
-        mcp_names = context.get("connected_mcp") or []
+        if context.memory_catalog:
+            sections.append(f"Memory catalog:\n{context.memory_catalog}")
+        if context.memories:
+            sections.append(f"Relevant memory records:\n{context.memories}")
+        mcp_names = context.connected_mcp
         if mcp_names:
             sections.append(f"Connected MCP servers: {', '.join(mcp_names)}")
         return "\n\n".join(sections)

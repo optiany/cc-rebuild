@@ -20,14 +20,12 @@ from typing import Any
 from .base import LLMProvider
 from .headless_base import (
     EMULATED_TOOL_RESPONSE_SCHEMA,
-    ProcessRunner,
-    default_process_runner,
+    run_process,
     extract_json_object,
     parse_emulated_tool_response,
     render_headless_prompt,
 )
 from .types import (
-    HeadlessCLIError,
     LLMRequest,
     LLMResponse,
     TextBlock,
@@ -84,27 +82,29 @@ def _extract_agy_output(stdout: str) -> tuple[str, Usage, Any]:
 
 
 class AgyHeadlessProvider(LLMProvider):
+    """通过 agy 命令执行无头请求。"""
+
     name = "agy"
 
     def __init__(
         self,
-        binary: str = "agy",
-        workdir: Path | None = None,
-        tool_mode: str = "emulated",
-        native_mode: str = "accept-edits",
-        effort: str | None = None,
-        timeout: float = 300.0,
-        dangerously_skip_permissions: bool = False,
-        runner: ProcessRunner | None = None,
+        *,
+        binary: str,
+        workdir: Path,
+        tool_mode: str,
+        native_mode: str,
+        effort: str | None,
+        timeout: float,
+        dangerously_skip_permissions: bool,
     ):
+        """保存命令参数和工作目录。"""
         self.binary = binary
-        self.workdir = (workdir or Path.cwd()).resolve()
-        self.tool_mode = (tool_mode or "emulated").strip().lower()
+        self.workdir = workdir
+        self.tool_mode = tool_mode
         self.native_mode = native_mode
         self.effort = effort
         self.timeout = timeout
         self.dangerously_skip_permissions = dangerously_skip_permissions
-        self._runner = runner or default_process_runner
 
     def build_command(
         self,
@@ -156,14 +156,9 @@ class AgyHeadlessProvider(LLMProvider):
         emulate_tools = bool(request.tools) and self.tool_mode != "native"
         prompt = render_headless_prompt(request, emulate_tools=emulate_tools)
         argv = self.build_command(request, prompt, emulate_tools=emulate_tools)
-        proc = self._runner(argv, None, self.workdir, self.timeout)
+        proc = run_process(argv, None, self.workdir, self.timeout)
 
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).strip()[:600]
-            raise HeadlessCLIError(
-                f"[agy] exited with status {proc.returncode}: {detail}",
-                status_code=proc.returncode,
-            )
+        proc.check(self.name)
 
         text, usage, raw = _extract_agy_output(proc.stdout)
         model_name = request.model or "agy"

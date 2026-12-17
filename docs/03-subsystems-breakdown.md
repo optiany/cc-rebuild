@@ -21,14 +21,23 @@
 
 ---
 
-## 2. 工具执行、进程组清理与 Todo (`tools/base.py`, `tools/pool.py`)
+## 2. 工具执行、进程组清理与 Todo
+
+以 `read_file` 为例，可以沿着以下顺序查看一次工具调用。
+
+1. `tools/definitions.py` 用 `READ` 声明必填的 `path` 和可选的 `limit`、`offset`。模型只接收这些说明和参数结构。
+2. `tools/base.py` 的 `file_tools()` 将 `READ` 和本地的读取函数绑定。执行时才确定当前任务的工作目录，模型不能自行提供这个目录。
+3. `tools/pool.py` 用一个 `Tool` 保存定义和处理函数。`ToolPool.register()` 将它按名称存入字典。主会话、子 Agent 和队友拥有独立的工具池。
+4. `tools/execution.py` 的 `execute_tool()` 检查权限后调用处理函数，返回带原调用 ID 的 `ToolResultBlock`。这让模型能区分同一轮的多次调用。
+5. 新增普通本地工具时，在 `definitions.py` 定义契约，在 `builtin.py` 注册具体函数。系统提示词的可用工具列表自动从本轮工具定义生成。
+
 
 - **孤儿进程治理（`ProcessManager`）**：每条 `bash` 命令通过 `start_new_session=True` 启动在独立进程组中；超时、结束、进程退出（`atexit`）或收到 `SIGTERM` 时统一向整个进程组发送 `SIGTERM -> SIGKILL`，防止子进程泄漏。
 - **动态工具池（`ToolPool`）**：每轮调用 LLM 前实时合并：
   `27 个内置工具（含 Workflow） + 已连接 MCP Server 的工具`。
   只要模型刚调完 `connect_mcp("docs")`，下一轮工具池里立刻就会出现 `mcp__docs__search`，无需重启进程。
 - **双层计划分工（`TodoStore` vs `TaskStore`）**：
-  - `todo_write` 存在内存中，整表覆盖，服务于**单个 Agent 防跑偏**（连续 3 轮未更新 Todo 会自动注入 `<reminder>`）；
+  - `todo_write` 存在内存中，整表覆盖，服务于**单个 Agent 防跑偏**（连续执行至少 3 次计入统计的工具且未更新 Todo，下一轮会注入 `<reminder>`）；
   - `TaskStore` 持久化在 `.tasks/`，支持依赖图与多 Agent 认领，服务于**跨会话与团队协作**。
 
 ---

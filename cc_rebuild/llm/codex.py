@@ -22,13 +22,11 @@ from typing import Any
 from .base import LLMProvider
 from .headless_base import (
     EMULATED_TOOL_RESPONSE_SCHEMA,
-    ProcessRunner,
-    default_process_runner,
+    run_process,
     parse_emulated_tool_response,
     render_headless_prompt,
 )
 from .types import (
-    HeadlessCLIError,
     LLMRequest,
     LLMResponse,
     TextBlock,
@@ -77,23 +75,25 @@ def _parse_codex_jsonl(stdout: str) -> tuple[str, Usage, list[dict[str, Any]]]:
 
 
 class CodexHeadlessProvider(LLMProvider):
+    """通过 codex exec 执行无头请求。"""
+
     name = "codex"
 
     def __init__(
         self,
-        binary: str = "codex",
-        workdir: Path | None = None,
-        tool_mode: str = "emulated",
-        native_sandbox: str = "workspace-write",
-        timeout: float = 300.0,
-        runner: ProcessRunner | None = None,
+        *,
+        binary: str,
+        workdir: Path,
+        tool_mode: str,
+        native_sandbox: str,
+        timeout: float,
     ):
+        """保存命令参数和工作目录。"""
         self.binary = binary
-        self.workdir = (workdir or Path.cwd()).resolve()
-        self.tool_mode = (tool_mode or "emulated").strip().lower()
+        self.workdir = workdir
+        self.tool_mode = tool_mode
         self.native_sandbox = native_sandbox
         self.timeout = timeout
-        self._runner = runner or default_process_runner
 
     def build_command(
         self,
@@ -158,14 +158,9 @@ class CodexHeadlessProvider(LLMProvider):
                 schema_file=schema_file,
                 emulate_tools=emulate_tools,
             )
-            proc = self._runner(argv, prompt, self.workdir, self.timeout)
+            proc = run_process(argv, prompt, self.workdir, self.timeout)
 
-            if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout).strip()[:600]
-                raise HeadlessCLIError(
-                    f"[codex] exited with status {proc.returncode}: {detail}",
-                    status_code=proc.returncode,
-                )
+            proc.check(self.name)
 
             jsonl_text, usage, events = _parse_codex_jsonl(proc.stdout)
             file_text = (

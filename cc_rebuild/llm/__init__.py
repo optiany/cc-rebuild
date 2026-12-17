@@ -6,10 +6,8 @@ from .base import LLMProvider
 from .codex import CodexHeadlessProvider
 from .deepseek import DeepSeekProvider
 from .factory import (
-    DEFAULT_MODELS,
-    SUPPORTED_PROVIDERS,
+    PROVIDERS,
     create_provider,
-    default_model_for,
     normalize_provider_name,
 )
 from .mock import MockLLMProvider
@@ -39,7 +37,7 @@ __all__ = [
     "AnthropicProvider",
     "CodexHeadlessProvider",
     "ContentBlock",
-    "DEFAULT_MODELS",
+    "PROVIDERS",
     "DeepSeekProvider",
     "HeadlessCLIError",
     "LLMError",
@@ -53,7 +51,6 @@ __all__ = [
     "PromptTooLongError",
     "ProviderAuthError",
     "RateLimitError",
-    "SUPPORTED_PROVIDERS",
     "TextBlock",
     "ThinkingBlock",
     "ToolDefinition",
@@ -62,6 +59,5 @@ __all__ = [
     "Usage",
     "block_from_dict",
     "create_provider",
-    "default_model_for",
     "normalize_provider_name",
 ]

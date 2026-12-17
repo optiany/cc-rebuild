@@ -32,7 +32,8 @@ class LLMProvider(ABC):
         return self.name
 
 
-def _is_prompt_too_long(body: str) -> bool:
+def is_prompt_too_long(body: str) -> bool:
+    """识别 HTTP 和无头命令返回的上下文超限提示。"""
     lower = body.lower()
     return (
         ("prompt" in lower and "long" in lower)
@@ -53,7 +54,7 @@ def classify_http_error(status_code: int, body: str, provider: str) -> LLMError:
         return RateLimitError(message, status_code=status_code)
     if status_code in (503, 529) or "overloaded" in body.lower():
         return OverloadedError(message, status_code=status_code)
-    if status_code == 400 and _is_prompt_too_long(body):
+    if status_code == 400 and is_prompt_too_long(body):
         return PromptTooLongError(message, status_code=status_code)
     return LLMError(message, status_code=status_code)
 

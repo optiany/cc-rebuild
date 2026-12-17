@@ -1,118 +1,95 @@
-"""Provider registry and factory for constructing decoupled LLM adapters."""
+"""注册内置模型服务，根据启动配置创建对应的协议适配器。"""
 
 from __future__ import annotations
 
-import os
-from pathlib import Path
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from .agy import AgyHeadlessProvider
-from .anthropic import AnthropicProvider
+from .anthropic import AnthropicProvider, DEFAULT_ANTHROPIC_VERSION
 from .base import LLMProvider
 from .codex import CodexHeadlessProvider
 from .deepseek import DeepSeekProvider
 from .mock import MockLLMProvider
 from .openai import OpenAIProvider
 
+if TYPE_CHECKING:
+    from ..config import RuntimeConfig
+
+
+@dataclass(frozen=True)
+class ProviderInfo:
+    """同一份注册信息用于参数解析、默认模型选择和 providers 命令。"""
+
+    model: str
+    description: str
+    auth: str
+    aliases: tuple[str, ...] = ()
+
+
 DEFAULT_PROVIDER = "deepseek"
-
-PROVIDER_ALIASES: dict[str, str] = {
-    "anthropic": "anthropic",
-    "claude": "anthropic",
-    "openai": "openai",
-    "deepseek": "deepseek",
-    "ds": "deepseek",
-    "agy": "agy",
-    "agy-headless": "agy",
-    "antigravity": "agy",
-    "codex": "codex",
-    "codex-headless": "codex",
-    "mock": "mock",
+DEFAULT_CLI_TIMEOUT = 300.0
+PROVIDERS = {
+    "anthropic": ProviderInfo("claude-opus-5-5", "Anthropic Messages API", "ANTHROPIC_API_KEY", ("claude",)),
+    "openai": ProviderInfo("gpt-6.3-astra", "OpenAI Chat Completions API", "OPENAI_API_KEY"),
+    "deepseek": ProviderInfo("deepseek-flash", "DeepSeek Flash / Pro", "DEEPSEEK_API_KEY", ("ds",)),
+    "agy": ProviderInfo("gemini-4-neon-medium", "Antigravity CLI", "local agy login", ("agy-headless", "antigravity")),
+    "codex": ProviderInfo("gpt-6.3-astra", "Codex CLI", "local codex login", ("codex-headless",)),
+    "mock": ProviderInfo("mock-model", "Deterministic offline mock", "(none)"),
 }
-
-DEFAULT_MODELS: dict[str, str] = {
-    "anthropic": "claude-opus-5-5",
-    "openai": "gpt-6.3-astra",
-    "deepseek": "deepseek-flash",
-    "agy": "gemini-4-neon-medium",
-    "codex": "gpt-6.3-astra",
-    "mock": "mock-model",
+PROVIDER_ALIASES = {
+    alias: name for name, info in PROVIDERS.items() for alias in (name, *info.aliases)
 }
-
-SUPPORTED_PROVIDERS = tuple(DEFAULT_MODELS)
 
 
 def normalize_provider_name(name: str) -> str:
+    """将用户输入或环境变量中的别名转换为注册名。"""
     key = name.strip().lower() or DEFAULT_PROVIDER
     if key not in PROVIDER_ALIASES:
-        supported = ", ".join(SUPPORTED_PROVIDERS)
-        raise ValueError(f"Unknown LLM provider {name!r}. Supported: {supported}")
+        raise ValueError(f"Unknown LLM provider {name!r}. Supported: {', '.join(PROVIDERS)}")
     return PROVIDER_ALIASES[key]
 
 
-def default_model_for(provider: str) -> str:
-    canonical = normalize_provider_name(provider)
-    return DEFAULT_MODELS[canonical]
-
-
-def create_provider(
-    provider_name: str,
-    *,
-    workdir: Path | None = None,
-    headless_tool_mode: str | None = None,
-    env: dict[str, str] | None = None,
-) -> LLMProvider:
-    """Instantiate an LLMProvider from canonical name/alias + environment."""
-    source = env if env is not None else os.environ
-    canonical = normalize_provider_name(provider_name)
-    tool_mode = (
-        headless_tool_mode
-        or source.get("HEADLESS_TOOL_MODE")
-        or "emulated"
-    )
-
-    if canonical == "anthropic":
-        api_key = source.get("ANTHROPIC_API_KEY")
+def create_provider(name: str, config: RuntimeConfig) -> LLMProvider:
+    """调用者提供规范名称和配置快照，仅解析当前服务的专用设置。"""
+    env = config.env
+    if name == "anthropic":
         return AnthropicProvider(
-            api_key=api_key,
-            auth_token=source.get("ANTHROPIC_AUTH_TOKEN"),
-            base_url=source.get("ANTHROPIC_BASE_URL"),
-            api_version=source.get("ANTHROPIC_VERSION", "2023-06-01"),
+            api_key=env.get("ANTHROPIC_API_KEY"),
+            auth_token=env.get("ANTHROPIC_AUTH_TOKEN"),
+            base_url=env.get("ANTHROPIC_BASE_URL"),
+            api_version=env.get("ANTHROPIC_VERSION", DEFAULT_ANTHROPIC_VERSION),
         )
-
-    if canonical == "openai":
-        return OpenAIProvider(
-            api_key=source.get("OPENAI_API_KEY"),
-            base_url=source.get("OPENAI_BASE_URL"),
-        )
-
-    if canonical == "deepseek":
+    if name == "openai":
+        return OpenAIProvider(api_key=env.get("OPENAI_API_KEY"), base_url=env.get("OPENAI_BASE_URL"))
+    if name == "deepseek":
         return DeepSeekProvider(
-            api_key=source.get("DEEPSEEK_API_KEY"),
-            base_url=source.get("DEEPSEEK_BASE_URL"),
-            protocol=source.get("DEEPSEEK_PROTOCOL", "openai"),
-            thinking=source.get("DEEPSEEK_THINKING", "enabled"),
+            api_key=env.get("DEEPSEEK_API_KEY"),
+            base_url=env.get("DEEPSEEK_BASE_URL"),
+            protocol=env.get("DEEPSEEK_PROTOCOL", "openai"),
+            thinking=env.get("DEEPSEEK_THINKING", "enabled"),
         )
+    if name == "mock":
+        return MockLLMProvider()
+    if name not in ("agy", "codex"):
+        raise ValueError(f"Unknown provider: {name}")
 
-    if canonical == "agy":
+    binary = env.get(f"{name.upper()}_BIN", name)
+    timeout = float(env.get(f"{name.upper()}_TIMEOUT", DEFAULT_CLI_TIMEOUT))
+    if name == "agy":
         return AgyHeadlessProvider(
-            binary=source.get("AGY_BIN", "agy"),
-            workdir=workdir,
-            tool_mode=tool_mode,
-            native_mode=source.get("AGY_NATIVE_MODE", "accept-edits"),
-            effort=source.get("AGY_EFFORT") or None,
-            timeout=float(source.get("AGY_TIMEOUT", "300")),
-            dangerously_skip_permissions=(
-                source.get("AGY_SKIP_PERMISSIONS", "").lower() in ("1", "true", "yes")
-            ),
+            binary=binary,
+            workdir=config.workdir,
+            tool_mode=config.headless_tool_mode,
+            native_mode=env.get("AGY_NATIVE_MODE", "accept-edits"),
+            effort=env.get("AGY_EFFORT") or None,
+            timeout=timeout,
+            dangerously_skip_permissions=env.get("AGY_SKIP_PERMISSIONS", "").lower() in ("1", "true", "yes"),
         )
-
-    if canonical == "codex":
-        return CodexHeadlessProvider(
-            binary=source.get("CODEX_BIN", "codex"),
-            workdir=workdir,
-            tool_mode=tool_mode,
-            native_sandbox=source.get("CODEX_NATIVE_SANDBOX", "workspace-write"),
-            timeout=float(source.get("CODEX_TIMEOUT", "300")),
-        )
-
-    return MockLLMProvider()
+    return CodexHeadlessProvider(
+        binary=binary,
+        workdir=config.workdir,
+        tool_mode=config.headless_tool_mode,
+        native_sandbox=env.get("CODEX_NATIVE_SANDBOX", "workspace-write"),
+        timeout=timeout,
+    )

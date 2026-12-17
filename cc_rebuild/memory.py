@@ -1,7 +1,7 @@
 """Cross-session Selective Memory Manager (refactored from s09 + s15).
 
 Decoupled completely from the Anthropic SDK: recall selection, post-turn
-extraction, and periodic consolidation all call the injected `LLMProvider`.
+extraction, and periodic consolidation all call the shared `ModelSession`.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from .llm.base import LLMProvider
+from .llm.session import ModelSession
 from .llm.types import LLMRequest, Message
 from .skills import parse_frontmatter
 
@@ -173,15 +173,13 @@ class MemoryManager:
     def __init__(
         self,
         workdir: Path,
-        provider: LLMProvider,
-        model: str,
-        memory_dir: Path | None = None,
+        session: ModelSession,
     ):
+        """在当前工作区的 .memory 目录管理长期记忆。"""
         self.workdir = workdir.resolve()
-        self.memory_dir = (memory_dir or (self.workdir / ".memory")).resolve()
+        self.memory_dir = (self.workdir / ".memory").resolve()
         self.index_name = "MEMORY.md"
-        self.provider = provider
-        self.model = model
+        self.session = session
 
     def _memory_path(self, filename: str, *, allow_index: bool = False) -> Path:
         if Path(filename).name != filename:
@@ -319,9 +317,9 @@ class MemoryManager:
             f"Current request:\n{query}\n\nMemory catalog:\n{catalog[:12000]}"
         )
         try:
-            response = self.provider.complete(
+            response = self.session.provider.complete(
                 LLMRequest(
-                    model=self.model,
+                    model=self.session.model,
                     messages=[Message.user(prompt)],
                     max_tokens=200,
                 )
@@ -379,9 +377,9 @@ class MemoryManager:
             f"Existing memory catalog:\n{existing[:6000]}\n\nDialogue:\n{dialogue}"
         )
         try:
-            response = self.provider.complete(
+            response = self.session.provider.complete(
                 LLMRequest(
-                    model=self.model,
+                    model=self.session.model,
                     messages=[Message.user(prompt)],
                     max_tokens=1000,
                 )
@@ -434,9 +432,9 @@ class MemoryManager:
                 raise ValueError(
                     "memory store is too large for one consolidation pass"
                 )
-            response = self.provider.complete(
+            response = self.session.provider.complete(
                 LLMRequest(
-                    model=self.model,
+                    model=self.session.model,
                     messages=[Message.user(prompt)],
                     max_tokens=3000,
                 )

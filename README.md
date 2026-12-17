@@ -2,7 +2,7 @@
 
 `cc-rebuild` 是对 `learn-claude-code`（`s01` ~ `s17`）的工程化重构版本：
 
-1. **按功能拆解 `s15` 单体代码**：把原本 3,291 行的教学脚本与动态加载的 `s09_memory` 拆解为职责单一、依赖注入、无全局状态污染的模块化 Python 包。
+1. **按功能拆解 `s15` 单体代码**：把原本 3,291 行的教学脚本与动态加载的 `s09_memory` 拆解为按功能组织的 Python 包，由 `AgentHarness(config)` 创建会话和各子系统。
 2. **原生融合 `s16` Workflow Runtime 与 `s17` Goal Loop**：
    - `Workflow` 工具成为主工具池的一等公民（共 27 个内置工具 + 动态 MCP 工具）；
    - `/goal` 目标闸门直接挂在主循环的返回边界，并与后台任务状态联动（有后台命令在跑时自动 `defer`）。
@@ -15,6 +15,17 @@
    - `mock`（离线确定性测试与演示）
 
 ---
+
+## 读源码从哪里开始
+
+先用 `python3 -m cc_rebuild -p mock "hello"` 跑通一次离线请求，再按下面的顺序读代码。
+
+1. [cli.py](cc_rebuild/cli.py) 将命令行拆成工作目录、显式选项和输入文本。
+2. [config.py](cc_rebuild/config.py) 生成启动配置。优先级从高到低为命令行、系统环境、工作目录 `.env`、仓库 `.env`、代码默认值。文件里的值保存在当前配置中，不写入进程的 `os.environ`。
+3. [harness.py](cc_rebuild/harness.py) 创建会话。先读 `submit()`，再跟着 `run_loop() → _run_turns() → _call_llm()` 到达模型请求。
+4. [tools/builtin.py](cc_rebuild/tools/builtin.py) 展示定义与处理函数怎样绑定。[tools/execution.py](cc_rebuild/tools/execution.py) 展示一次工具调用怎样经过权限检查并返回结果。
+
+[架构与主循环](docs/01-architecture.md) 通过一次模型切换说明配置、会话、查询和请求的生命周期。
 
 ## 架构总览
 
@@ -38,7 +49,7 @@
 │    外层容错恢复 (recovery.py): 429 退避 / 529 降级切换 / max_tokens 续写 / 应急压缩     │
 │                                                                                        │
 │  [分支判断]                                                                            │
-│    ├─ 有 tool_use ─▶ PreToolUse Hooks & 权限闸门 ─▶ 27 内置工具 + Workflow + MCP       │
+│    ├─ 有 tool_use ─▶ PreToolUse Hooks & 权限闸门 ─▶ 27 个内置工具（含 Workflow）+ MCP       │
 │    │                 ─▶ PostToolUse Hooks ─▶ tool_result + 后台通知写回 messages       │
 │    └─ 无 tool_use ─▶ s17 Goal Loop Stop Gate (独立无工具判断器)                        │
 │                      ├─ block ─▶ 驳回理由写回 messages，继续同一循环                   │
@@ -169,7 +180,7 @@ python3 -m unittest discover -s tests -v
 为了方便按主题深入理解代码设计，本仓库提供 4 篇体系化解读文档：
 
 1. [01 - 整体架构与主循环深度解读](docs/01-architecture.md)
-   - 从教学单体到依赖注入式 Harness 的演进、完整主循环状态流、并发锁分层与异步唤醒机制。
+   - 从配置到 AgentHarness 的启动过程、完整主循环状态流、并发锁分层与异步唤醒机制。
 2. [02 - 解耦的 LLM 协议适配层解读](docs/02-llm-adapter-layer.md)
    - Canonical IR 设计、`anthropic`/`openai`/`deepseek` 协议映射细节，以及 `agy`/`codex` 无头模式 `emulated` 与 `native` 双模式的架构取舍。
 3. [03 - 核心子系统按功能拆解解读](docs/03-subsystems-breakdown.md)

@@ -16,7 +16,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from ..llm.types import ToolDefinition
+from ..tasks import TaskStore
+from . import definitions as spec
+from .pool import ToolPool
 
 
 def safe_path(path: str, cwd: Path) -> Path:
@@ -27,29 +29,19 @@ def safe_path(path: str, cwd: Path) -> Path:
     return resolved
 
 
-def call_tool_handler(
-    handler: Callable[..., Any] | None,
-    args: dict[str, Any] | None,
-    name: str,
-) -> str:
-    if handler is None:
-        return f"Unknown tool: {name}"
-    try:
-        return str(handler(**(args or {})))
-    except Exception as exc:
-        return f"Error: {type(exc).__name__}: {exc}"
-
-
 class ProcessManager:
     """Runs shell commands inside isolated process groups and guarantees cleanup."""
 
-    def __init__(self, register_signals: bool = False):
+    def __init__(self):
+        """跟踪当前会话启动的子进程。"""
         self._processes: set[subprocess.Popen[str]] = set()
         self._lock = threading.RLock()
-        if register_signals:
-            atexit.register(self.stop_all)
-            if threading.current_thread() is threading.main_thread():
-                signal.signal(signal.SIGTERM, self._handle_termination)
+
+    def register_signals(self) -> None:
+        """仅在 CLI 入口注册进程级退出清理。"""
+        atexit.register(self.stop_all)
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGTERM, self._handle_termination)
 
     @staticmethod
     def _stop_process_group(process: subprocess.Popen[str]) -> None:
@@ -113,14 +105,8 @@ class ProcessManager:
             return output
         return f"Error: command exited with status {exit_code}\n{output}"
 
-    def run_bash(
-        self,
-        command: str,
-        cwd: Path,
-        run_in_background: bool = False,
-    ) -> str:
-        # `run_in_background` is consumed by the dispatcher; direct calls run sync.
-        _ = run_in_background
+    def run_bash(self, command: str, cwd: Path) -> str:
+        """同步运行命令并格式化输出。"""
         output, exit_code = self.run_bash_process(command, cwd)
         return self.format_bash_result(output, exit_code)
 
@@ -208,7 +194,7 @@ class TodoStore:
                 return None, f"Error: todos[{idx}] must be an object"
             if "content" not in todo or "status" not in todo:
                 return None, f"Error: todos[{idx}] missing 'content' or 'status'"
-            if todo["status"] not in ("pending", "in_progress", "completed"):
+            if todo["status"] not in spec.TODO_STATUSES:
                 return (
                     None,
                     f"Error: todos[{idx}] has invalid status '{todo['status']}'",
@@ -227,65 +213,30 @@ class TodoStore:
         return f"Updated {len(self.items)} todos"
 
 
-def core_file_tool_definitions(*, include_background: bool = False) -> list[ToolDefinition]:
-    bash_props: dict[str, Any] = {"command": {"type": "string"}}
-    if include_background:
-        bash_props["run_in_background"] = {"type": "boolean"}
-    return [
-        ToolDefinition(
-            name="bash",
-            description="Run a shell command.",
-            input_schema={
-                "type": "object",
-                "properties": bash_props,
-                "required": ["command"],
-            },
-        ),
-        ToolDefinition(
-            name="read_file",
-            description="Read file contents.",
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "limit": {"type": "integer"},
-                    "offset": {"type": "integer"},
-                },
-                "required": ["path"],
-            },
-        ),
-        ToolDefinition(
-            name="write_file",
-            description="Write content to a file.",
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "content": {"type": "string"},
-                },
-                "required": ["path", "content"],
-            },
-        ),
-        ToolDefinition(
-            name="edit_file",
-            description="Replace exact text in a file once.",
-            input_schema={
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "old_text": {"type": "string"},
-                    "new_text": {"type": "string"},
-                },
-                "required": ["path", "old_text", "new_text"],
-            },
-        ),
-        ToolDefinition(
-            name="glob",
-            description="Find files matching a glob pattern; ** matches recursively.",
-            input_schema={
-                "type": "object",
-                "properties": {"pattern": {"type": "string"}},
-                "required": ["pattern"],
-            },
-        ),
-    ]
+def file_tools(
+    processes: ProcessManager, current_cwd: Callable[[], Path], *, background: bool,
+) -> ToolPool:
+    """三个角色共用的五个基础工具。切换任务后，下一次调用自动使用新目录。"""
+    pool = ToolPool()
+    pool.register(spec.bash(background), lambda command: processes.run_bash(command, current_cwd()))
+    pool.register(spec.READ, lambda **args: run_read(cwd=current_cwd(), **args))
+    pool.register(spec.WRITE, lambda **args: run_write(cwd=current_cwd(), **args))
+    pool.register(spec.EDIT, lambda **args: run_edit(cwd=current_cwd(), **args))
+    pool.register(spec.GLOB, lambda **args: run_glob(cwd=current_cwd(), **args))
+    return pool
+
+
+def register_task_tools(pool: ToolPool, tasks: TaskStore, owner: str) -> None:
+    """主会话和队友共用任务操作，由宿主绑定领取人，模型只能提供任务 ID。"""
+    def list_tasks() -> str:
+        items = tasks.list_all()
+        return "\n".join(
+            f"  {t.id}: {t.subject} [{t.status}]" + (f" (wt:{t.worktree})" if t.worktree else "")
+            for t in items
+        ) or "No tasks."
+
+    pool.register(spec.LIST_TASKS, list_tasks)
+    if owner == "agent":
+        pool.register(spec.GET_TASK, tasks.get_json)
+    pool.register(spec.CLAIM_TASK, lambda task_id: tasks.claim(task_id, owner))
+    pool.register(spec.COMPLETE_TASK, lambda task_id: tasks.complete(task_id, owner))

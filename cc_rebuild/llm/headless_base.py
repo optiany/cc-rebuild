@@ -27,9 +27,13 @@ import secrets
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
+from .base import is_prompt_too_long
 from .types import (
+    OverloadedError,
+    PromptTooLongError,
+    RateLimitError,
     ContentBlock,
     HeadlessCLIError,
     LLMRequest,
@@ -78,20 +82,34 @@ EMULATED_TOOL_RESPONSE_SCHEMA: dict[str, Any] = {
 
 @dataclass(frozen=True)
 class ProcessResult:
+    """无头命令的输出与退出状态，统一转换为模型层错误。"""
+
     returncode: int
     stdout: str
     stderr: str
 
+    def check(self, provider: str) -> None:
+        """让两个 CLI 共享错误分类，主循环只需处理标准异常。"""
+        if self.returncode == 0:
+            return
+        detail = (self.stderr or self.stdout).strip()[:600]
+        message = f"[{provider}] exited with status {self.returncode}: {detail}"
+        if is_prompt_too_long(detail):
+            raise PromptTooLongError(message)
+        if "429" in detail:
+            raise RateLimitError(message)
+        if "529" in detail or "overloaded" in detail.lower():
+            raise OverloadedError(message)
+        raise HeadlessCLIError(message, status_code=self.returncode)
 
-ProcessRunner = Callable[[list[str], str | None, Path, float], ProcessResult]
 
-
-def default_process_runner(
+def run_process(
     argv: list[str],
     stdin_text: str | None,
     cwd: Path,
     timeout: float,
 ) -> ProcessResult:
+    """执行无头命令并收集退出码和输出。"""
     try:
         completed = subprocess.run(
             argv,

@@ -4,37 +4,30 @@ from __future__ import annotations
 
 import threading
 from pathlib import Path
-from typing import Callable
 
 from .hooks import HookManager
 from .llm.types import ToolUseBlock
+from .tasks import TaskStore
 from .tools.base import ProcessManager
 
 
 class BackgroundTaskManager:
     """Runs `bash(run_in_background=True)` asynchronously and queues notifications."""
 
-    def __init__(
-        self,
-        process_manager: ProcessManager,
-        hooks: HookManager,
-        cwd_provider: Callable[[], tuple[Path | None, str | None]],
-    ):
+    def __init__(self, process_manager: ProcessManager, hooks: HookManager, task_store: TaskStore):
+        """跟踪后台命令和待投递的结果。"""
         self.process_manager = process_manager
         self.hooks = hooks
-        self._cwd_provider = cwd_provider
+        self.task_store = task_store
         self._lock = threading.Lock()
         self._counter = 0
         self.tasks: dict[str, dict[str, str | None]] = {}
         self.results: dict[str, str] = {}
 
-    @staticmethod
-    def should_run_background(tool_name: str, tool_input: dict) -> bool:
-        return tool_name == "bash" and tool_input.get("run_in_background") is True
-
     def start(self, block: ToolUseBlock) -> str:
-        command = str(block.input.get("command", block.name))
-        cwd, cwd_error = self._cwd_provider()
+        """启动时固定任务目录，切换任务不会影响正在运行的命令。"""
+        cwd = self.task_store.assignment_cwd("agent")
+        command = str(block.input["command"])
 
         with self._lock:
             self._counter += 1
@@ -43,20 +36,12 @@ class BackgroundTaskManager:
                 "tool_use_id": block.id,
                 "command": command,
                 "status": "running",
-                "cwd": str(cwd) if cwd else None,
+                "cwd": str(cwd),
             }
 
         def worker() -> None:
             try:
-                if block.name != "bash":
-                    raise ValueError("only bash can run in the background")
-                if cwd_error or cwd is None:
-                    raise ValueError(
-                        (cwd_error or "invalid cwd").removeprefix("Error: ")
-                    )
-                output, exit_code = self.process_manager.run_bash_process(
-                    str(block.input["command"]), cwd
-                )
+                output, exit_code = self.process_manager.run_bash_process(command, cwd)
                 result = self.process_manager.format_bash_result(output, exit_code)
                 status = "completed" if exit_code == 0 else "failed"
             except Exception as exc:

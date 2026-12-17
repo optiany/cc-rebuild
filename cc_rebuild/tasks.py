@@ -30,13 +30,10 @@ class Task:
 class TaskStore:
     """File-backed DAG of tasks under `<workdir>/.tasks/` with atomic claim leases."""
 
-    def __init__(
-        self,
-        workdir: Path,
-        tasks_dir: Path | None = None,
-    ):
+    def __init__(self, workdir: Path):
+        """将任务文件和跨进程锁放在工作区的 .tasks 目录。"""
         self.workdir = workdir.resolve()
-        self.tasks_dir = (tasks_dir or (self.workdir / ".tasks")).resolve()
+        self.tasks_dir = (self.workdir / ".tasks").resolve()
         self._lock_path = self.tasks_dir / ".lock"
         self.lock = threading.RLock()
         self._local = threading.local()

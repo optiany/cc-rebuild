@@ -14,6 +14,8 @@ from pathlib import Path
 
 from cc_rebuild.background import BackgroundTaskManager
 from cc_rebuild.compaction import ContextCompactor
+from cc_rebuild.config import RuntimeConfig
+from cc_rebuild.llm.session import ModelSession
 from cc_rebuild.cron import CronScheduler, cron_matches, validate_cron
 from cc_rebuild.hooks import HookManager
 from cc_rebuild.llm import (
@@ -40,12 +42,8 @@ class TestSubsystems(unittest.TestCase):
             root = Path(tmp)
             mock = MockLLMProvider([LLMResponse(content=[TextBlock("summary")])])
             compactor = ContextCompactor(
-                provider=mock,
-                model="mock",
-                transcript_dir=root / ".transcripts",
-                tool_results_dir=root / ".tool_results",
-                context_limit=2000,
-                keep_recent_tool_results=2,
+                ModelSession(mock, "mock", None),
+                RuntimeConfig(root, context_limit=2000, keep_recent_tool_results=2),
             )
             messages: list[Message] = [Message.user("initial request")]
             for i in range(12):
@@ -87,10 +85,7 @@ class TestSubsystems(unittest.TestCase):
         result = call_with_retry(
             flaky,
             state,
-            max_retries=5,
-            max_consecutive_529=2,
-            base_delay_ms=1,
-            sleep_fn=lambda _s: None,
+            RuntimeConfig(Path.cwd(), max_retries=5, max_consecutive_529=2, base_delay_ms=0),
         )
         self.assertEqual(result, "fallback-model")
         self.assertEqual(state.current_model, "fallback-model")
@@ -127,7 +122,7 @@ class TestSubsystems(unittest.TestCase):
                     LLMResponse(content=[TextBlock("[0]")]),
                 ]
             )
-            mem = MemoryManager(root, mock, "mock")
+            mem = MemoryManager(root, ModelSession(mock, "mock", None))
             stored = mem.extract_memories([Message.user("Always use pytest")])
             self.assertEqual(stored, 1)
             self.assertIn("Use pytest", mem.read_index())
@@ -191,7 +186,7 @@ class TestSubsystems(unittest.TestCase):
             root = Path(tmp)
             pm = ProcessManager()
             hooks = HookManager()
-            bg = BackgroundTaskManager(pm, hooks, lambda: (root, None))
+            bg = BackgroundTaskManager(pm, hooks, TaskStore(root))
             block = ToolUseBlock(
                 id="tu_bg",
                 name="bash",
@@ -247,7 +242,7 @@ class TestSubsystems(unittest.TestCase):
             tasks = TaskStore(root)
             hooks = HookManager()
             pm = ProcessManager()
-            team = TeamManager(mock, "mock", tasks, hooks, pm, root / ".mailboxes")
+            team = TeamManager(ModelSession(mock, "mock", None), tasks, hooks, pm, RuntimeConfig.default_max_tokens)
 
             t = tasks.create("Refactor auth")
             tasks.claim(t.id, owner="worker1")
@@ -260,7 +255,7 @@ class TestSubsystems(unittest.TestCase):
                 ToolUseBlock(id="1", name="write_file", input={"path": "a.py", "content": "x"}),
                 {},
             )
-            self.assertIn("Blocked: plan status is required", blocked)
+            self.assertIn("Blocked: plan status is required", blocked.content)
 
             submit_msg = team._teammate_submit_plan("worker1", "Step 1: edit auth.py")
             self.assertIn("Plan submitted", submit_msg)

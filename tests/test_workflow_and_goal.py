@@ -13,6 +13,7 @@ from pathlib import Path
 from cc_rebuild.config import RuntimeConfig
 from cc_rebuild.goal import GoalController, PromptGoalEvaluator
 from cc_rebuild.harness import AgentHarness
+from cc_rebuild.llm.session import ModelSession
 from cc_rebuild.llm import (
     LLMResponse,
     MockLLMProvider,
@@ -22,8 +23,6 @@ from cc_rebuild.llm import (
 )
 from cc_rebuild.workflow import (
     DEMO_CHANGES,
-    MockAgentRunner,
-    WorkflowInputError,
     WorkflowRuntime,
 )
 
@@ -32,8 +31,7 @@ class TestWorkflowAndGoalIntegration(unittest.TestCase):
     def test_s16_workflow_journal_and_resume_hits_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             runtime = WorkflowRuntime(
-                store_dir=Path(tmp) / ".workflows",
-                runner_factory=MockAgentRunner,
+                workdir=Path(tmp), session=None,
             )
             out1 = asyncio.run(
                 runtime.run_workflow(
@@ -61,8 +59,7 @@ class TestWorkflowAndGoalIntegration(unittest.TestCase):
     def test_s16_workflow_budget_and_nesting_limit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             runtime = WorkflowRuntime(
-                store_dir=Path(tmp) / ".workflows",
-                runner_factory=MockAgentRunner,
+                workdir=Path(tmp), session=None,
             )
 
             async def nested_l2(ctx, args):
@@ -91,79 +88,73 @@ class TestWorkflowAndGoalIntegration(unittest.TestCase):
     def test_s17_goal_loop_blocks_until_evidence_then_achieves(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            worker_provider = MockLLMProvider(
-                [
-                    # Turn 1: worker stops early without running tests
-                    LLMResponse(
-                        content=[TextBlock("I think everything looks fine.")],
-                        stop_reason="end_turn",
-                        usage=Usage(50, 20),
-                    ),
-                    # Turn 2: after Goal Gate blocks, worker runs bash verification
-                    LLMResponse(
-                        content=[
-                            ToolUseBlock(
-                                id="tu_1",
-                                name="bash",
-                                input={"command": "echo 'ALL TESTS PASSED'"},
-                            )
-                        ],
-                        stop_reason="tool_use",
-                        usage=Usage(60, 25),
-                    ),
-                    # Turn 3: worker reports concrete evidence
-                    LLMResponse(
-                        content=[TextBlock("Ran verification: ALL TESTS PASSED (exit 0).")],
-                        stop_reason="end_turn",
-                        usage=Usage(70, 20),
-                    ),
-                ]
-            )
-            eval_provider = MockLLMProvider(
-                [
-                    # Evaluation 1: reject unverified claim
-                    LLMResponse(
-                        content=[
-                            TextBlock(
-                                json.dumps(
-                                    {
-                                        "ok": False,
-                                        "reason": "No verification command output in conversation yet.",
-                                        "impossible": False,
-                                    }
-                                )
-                            )
-                        ]
-                    ),
-                    # Evaluation 2: accept concrete evidence
-                    LLMResponse(
-                        content=[
-                            TextBlock(
-                                json.dumps(
-                                    {
-                                        "ok": True,
-                                        "reason": "Observed ALL TESTS PASSED with exit 0.",
-                                        "impossible": False,
-                                    }
-                                )
-                            )
-                        ]
-                    ),
-                ]
-            )
-
-            cfg = RuntimeConfig(
+            harness = AgentHarness(RuntimeConfig(
                 workdir=root,
                 provider="mock",
                 model="mock-worker",
+                goal_evaluator_provider="mock",
+                goal_evaluator_model="mock-eval",
                 interactive_permissions=False,
-            )
-            harness = AgentHarness(
-                cfg,
-                provider=worker_provider,
-                goal_evaluator=PromptGoalEvaluator(eval_provider, "mock-eval"),
-                enable_memory=False,
-            )
+            ))
+            eval_provider = harness.goal.evaluator.session.provider
+            for response in [
+                # Turn 1: worker stops early without running tests
+                LLMResponse(
+                    content=[TextBlock("I think everything looks fine.")],
+                    stop_reason="end_turn",
+                    usage=Usage(50, 20),
+                ),
+                # Turn 2: after Goal Gate blocks, worker runs bash verification
+                LLMResponse(
+                    content=[
+                        ToolUseBlock(
+                            id="tu_1",
+                            name="bash",
+                            input={"command": "echo 'ALL TESTS PASSED'"},
+                        )
+                    ],
+                    stop_reason="tool_use",
+                    usage=Usage(60, 25),
+                ),
+                # Turn 3: worker reports concrete evidence
+                LLMResponse(
+                    content=[TextBlock("Ran verification: ALL TESTS PASSED (exit 0).")],
+                    stop_reason="end_turn",
+                    usage=Usage(70, 20),
+                ),
+            ]:
+                harness.session.provider.push(response)
+            for response in [
+                # Evaluation 1: reject unverified claim
+                LLMResponse(
+                    content=[
+                        TextBlock(
+                            json.dumps(
+                                {
+                                    "ok": False,
+                                    "reason": "No verification command output in conversation yet.",
+                                    "impossible": False,
+                                }
+                            )
+                        )
+                    ]
+                ),
+                # Evaluation 2: accept concrete evidence
+                LLMResponse(
+                    content=[
+                        TextBlock(
+                            json.dumps(
+                                {
+                                    "ok": True,
+                                    "reason": "Observed ALL TESTS PASSED with exit 0.",
+                                    "impossible": False,
+                                }
+                            )
+                        )
+                    ]
+                ),
+            ]:
+                eval_provider.push(response)
 
             res = harness.submit("/goal Verify echo command prints ALL TESTS PASSED")
             self.assertEqual(res.status, "achieved")
@@ -177,7 +168,7 @@ class TestWorkflowAndGoalIntegration(unittest.TestCase):
     def test_s17_goal_defers_while_background_running_and_restores_events(self) -> None:
         eval_provider = MockLLMProvider([])
         controller = GoalController(
-            evaluator=PromptGoalEvaluator(eval_provider, "mock-eval"),
+            evaluator=PromptGoalEvaluator(ModelSession(eval_provider, "mock-eval", None), None),
             block_cap=2,
         )
         controller.set_goal("pytest passes")
@@ -187,8 +178,8 @@ class TestWorkflowAndGoalIntegration(unittest.TestCase):
 
         # Restore active goal from recorded events
         restored = GoalController.restore(
-            PromptGoalEvaluator(eval_provider, "mock-eval"),
-            controller.events,
+            PromptGoalEvaluator(ModelSession(eval_provider, "mock-eval", None), None),
+            controller.events, block_cap=2,
         )
         self.assertIsNotNone(restored.active)
         self.assertEqual(restored.active.condition, "pytest passes")
@@ -197,36 +188,29 @@ class TestWorkflowAndGoalIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # First LLM turn calls the `Workflow` tool; second turn summarizes result.
-            provider = MockLLMProvider(
-                [
-                    LLMResponse(
-                        content=[
-                            ToolUseBlock(
-                                id="tu_wf",
-                                name="Workflow",
-                                input={
-                                    "name": "review-changes",
-                                    "args": {"changes": DEMO_CHANGES},
-                                },
-                            )
-                        ],
-                        stop_reason="tool_use",
-                    ),
-                    LLMResponse(
-                        content=[TextBlock("Workflow review completed cleanly.")],
-                        stop_reason="end_turn",
-                    ),
-                ]
-            )
-            cfg = RuntimeConfig(
-                workdir=root,
-                provider="mock",
-                model="mock-model",
-                interactive_permissions=False,
-            )
-            harness = AgentHarness(cfg, provider=provider, enable_memory=False)
-            # Use deterministic MockAgentRunner inside WorkflowRuntime for this test
-            harness.workflows.runner_factory = MockAgentRunner
+            harness = AgentHarness(RuntimeConfig(
+                workdir=root, provider="mock", interactive_permissions=False,
+            ))
+            for response in [
+                LLMResponse(
+                    content=[
+                        ToolUseBlock(
+                            id="tu_wf",
+                            name="Workflow",
+                            input={
+                                "name": "review-changes",
+                                "args": {"changes": DEMO_CHANGES},
+                            },
+                        )
+                    ],
+                    stop_reason="tool_use",
+                ),
+                LLMResponse(
+                    content=[TextBlock("Workflow review completed cleanly.")],
+                    stop_reason="end_turn",
+                ),
+            ]:
+                harness.session.provider.push(response)
 
             res = harness.submit("Run review-changes workflow on SQL snippet")
             self.assertEqual(res.status, "allow")
@@ -240,16 +224,16 @@ class TestWorkflowAndGoalIntegration(unittest.TestCase):
             # Verify hot-switching providers mid-session works seamlessly
             sw = harness.submit("/provider deepseek deepseek-v4-pro")
             self.assertEqual(sw.status, "switched")
-            self.assertEqual(harness.provider.name, "deepseek")
-            self.assertEqual(harness.model, "deepseek-v4-pro")
+            self.assertEqual(harness.session.provider.name, "deepseek")
+            self.assertEqual(harness.session.model, "deepseek-v4-pro")
 
             sw_agy = harness.submit("/provider agy")
             self.assertEqual(sw_agy.status, "switched")
-            self.assertEqual(harness.provider.name, "agy")
+            self.assertEqual(harness.session.provider.name, "agy")
 
             sw_codex = harness.submit("/provider codex")
             self.assertEqual(sw_codex.status, "switched")
-            self.assertEqual(harness.provider.name, "codex")
+            self.assertEqual(harness.session.provider.name, "codex")
 
 
 if __name__ == "__main__":

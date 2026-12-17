@@ -1,14 +1,13 @@
 """Persistent Agent Teams, File-Backed MessageBus, and Protocol State Machine (s13 + s15).
 
 Decoupled from Anthropic SDK: every teammate thread runs its WORK -> result -> IDLE
--> auto-claim cycle through the injected `LLMProvider`.
+-> auto-claim cycle through the shared `ModelSession`.
 """
 
 from __future__ import annotations
 
 import json
 import random
-import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -16,31 +15,23 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .hooks import HookManager
-from .llm.base import LLMProvider
+from .llm.session import ModelSession
 from .llm.types import (
     LLMRequest,
     Message,
-    ToolDefinition,
     ToolResultBlock,
     ToolUseBlock,
 )
 from .tasks import TaskStore
-from .tools.base import (
-    ProcessManager,
-    call_tool_handler,
-    core_file_tool_definitions,
-    run_edit,
-    run_glob,
-    run_read,
-    run_write,
-)
+from .tools import definitions as spec
+from .tools.base import ProcessManager, file_tools, register_task_tools
+from .tools.execution import execute_tool
 
-VALID_AGENT_NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 RESERVED_TEAMMATE_NAMES = {"lead", "agent"}
 
 
 def is_valid_agent_name(name: str) -> bool:
-    return bool(VALID_AGENT_NAME.fullmatch(name))
+    return bool(spec.VALID_AGENT_NAME.fullmatch(name))
 
 
 class MessageBus:
@@ -141,20 +132,20 @@ class TeamManager:
 
     def __init__(
         self,
-        provider: LLMProvider,
-        model: str,
+        session: ModelSession,
         task_store: TaskStore,
         hooks: HookManager,
         process_manager: ProcessManager,
-        mailboxes_dir: Path,
+        max_tokens: int,
         idle_scan_interval: float = 2.0,
     ):
-        self.provider = provider
-        self.model = model
+        """队友共享当前模型，各自维护消息与任务归属。"""
+        self.session = session
         self.task_store = task_store
         self.hooks = hooks
         self.process_manager = process_manager
-        self.bus = MessageBus(mailboxes_dir)
+        self.max_tokens = max_tokens
+        self.bus = MessageBus(task_store.workdir / ".mailboxes")
         self.idle_scan_interval = idle_scan_interval
 
         self.lock = threading.RLock()
@@ -230,21 +221,21 @@ class TeamManager:
         )
         return True
 
-    def consume_lead_inbox(self, *, route_protocol: bool = True) -> list[dict[str, Any]]:
+    def consume_lead_inbox(self) -> list[dict[str, Any]]:
+        """读取主会话邮箱，同时处理计划和关停请求的回复。"""
         msgs = self.bus.read_inbox("lead")
-        if route_protocol:
-            for msg in msgs:
-                meta = msg.get("metadata", {})
-                req_id = meta.get("request_id", "")
-                msg_type = msg.get("type", "")
-                if req_id and msg_type.endswith("_response"):
-                    self.match_response(
-                        msg_type,
-                        req_id,
-                        bool(meta.get("approve", False)),
-                        msg.get("from", ""),
-                        msg.get("to", ""),
-                    )
+        for msg in msgs:
+            meta = msg.get("metadata", {})
+            req_id = meta.get("request_id", "")
+            msg_type = msg.get("type", "")
+            if req_id and msg_type.endswith("_response"):
+                self.match_response(
+                    msg_type,
+                    req_id,
+                    bool(meta.get("approve", False)),
+                    msg.get("from", ""),
+                    msg.get("to", ""),
+                )
         return msgs
 
     @staticmethod
@@ -353,70 +344,15 @@ class TeamManager:
         name: str,
         block: ToolUseBlock,
         handlers: dict[str, Callable[..., Any]],
-    ) -> str:
+    ) -> ToolResultBlock:
+        """队友在通用执行流程之前还需通过计划审批。"""
         gate = self.plan_gates.get(name, "not_required")
         if block.name in {"bash", "write_file", "edit_file"} and gate not in {
             "not_required",
             "approved",
         }:
-            return f"Blocked: plan status is {gate}."
-        blocked = self.hooks.trigger("PreToolUse", block)
-        if blocked is not None:
-            return str(blocked)
-        handler = handlers.get(block.name)
-        output = call_tool_handler(handler, block.input, block.name)
-        self.hooks.trigger("PostToolUse", block, output)
-        return str(output)
-
-    @staticmethod
-    def _teammate_tool_definitions() -> list[ToolDefinition]:
-        return [
-            *core_file_tool_definitions(include_background=False),
-            ToolDefinition(
-                name="send_message",
-                description="Send an intermediate message to 'lead' or an active teammate.",
-                input_schema={
-                    "type": "object",
-                    "properties": {
-                        "to": {"type": "string"},
-                        "content": {"type": "string"},
-                    },
-                    "required": ["to", "content"],
-                },
-            ),
-            ToolDefinition(
-                name="submit_plan",
-                description="Submit a plan for Lead approval.",
-                input_schema={
-                    "type": "object",
-                    "properties": {"plan": {"type": "string"}},
-                    "required": ["plan"],
-                },
-            ),
-            ToolDefinition(
-                name="list_tasks",
-                description="List all tasks on the board.",
-                input_schema={"type": "object", "properties": {}, "required": []},
-            ),
-            ToolDefinition(
-                name="claim_task",
-                description="Claim a pending task.",
-                input_schema={
-                    "type": "object",
-                    "properties": {"task_id": {"type": "string"}},
-                    "required": ["task_id"],
-                },
-            ),
-            ToolDefinition(
-                name="complete_task",
-                description="Mark an in-progress task as completed.",
-                input_schema={
-                    "type": "object",
-                    "properties": {"task_id": {"type": "string"}},
-                    "required": ["task_id"],
-                },
-            ),
-        ]
+            return ToolResultBlock(block.id, f"Blocked: plan status is {gate}.", is_error=True)
+        return execute_tool(block, handlers, self.hooks)
 
     # -- Lead-facing Team Operations --
 
@@ -505,59 +441,11 @@ class TeamManager:
             return False
 
         def run_loop() -> None:
-            def current_cwd() -> tuple[Path | None, str | None]:
+            def current_cwd() -> Path:
+                """队友必须先领取任务，才能访问对应工作区。"""
                 if name not in self.task_store.assignments:
-                    return None, "Error: Claim a Task before using workspace tools."
-                try:
-                    return self.task_store.assignment_cwd(name), None
-                except (FileNotFoundError, ValueError) as exc:
-                    return None, f"Error: Invalid task assignment: {exc}"
-
-            def _bash(command: str) -> str:
-                cwd, err = current_cwd()
-                return err or self.process_manager.run_bash(command, cwd=cwd)  # type: ignore[arg-type]
-
-            def _read(path: str, limit: int | None = None, offset: int = 0) -> str:
-                cwd, err = current_cwd()
-                return err or run_read(path, cwd=cwd, limit=limit, offset=offset)  # type: ignore[arg-type]
-
-            def _write(path: str, content: str) -> str:
-                cwd, err = current_cwd()
-                return err or run_write(path, content, cwd=cwd)  # type: ignore[arg-type]
-
-            def _edit(path: str, old_text: str, new_text: str) -> str:
-                cwd, err = current_cwd()
-                return err or run_edit(path, old_text, new_text, cwd=cwd)  # type: ignore[arg-type]
-
-            def _glob(pattern: str) -> str:
-                cwd, err = current_cwd()
-                return err or run_glob(pattern, cwd=cwd)  # type: ignore[arg-type]
-
-            def _list_tasks() -> str:
-                tasks = self.task_store.list_all()
-                if not tasks:
-                    return "No tasks."
-                return "\n".join(
-                    f"  {t.id}: {t.subject} [{t.status}]"
-                    + (f" (wt:{t.worktree})" if t.worktree else "")
-                    for t in tasks
-                )
-
-            def _claim_task(tid: str) -> str:
-                try:
-                    return self.task_store.claim(tid, owner=name)
-                except ValueError as exc:
-                    return f"Error: {exc}"
-                except FileNotFoundError:
-                    return f"Error: Task {tid} not found"
-
-            def _complete_task(tid: str) -> str:
-                try:
-                    return self.task_store.complete(tid, owner=name)
-                except ValueError as exc:
-                    return f"Error: {exc}"
-                except FileNotFoundError:
-                    return f"Error: Task {tid} not found"
+                    raise ValueError("Claim a Task before using workspace tools.")
+                return self.task_store.assignment_cwd(name)
 
             initial_prompt = prompt
             if task_id:
@@ -574,21 +462,11 @@ class TeamManager:
                 )
 
             messages: list[Message] = [Message.user(initial_prompt)]
-            sub_tools = self._teammate_tool_definitions()
-            sub_handlers: dict[str, Callable[..., Any]] = {
-                "bash": _bash,
-                "read_file": _read,
-                "write_file": _write,
-                "edit_file": _edit,
-                "glob": _glob,
-                "send_message": lambda to, content: self._teammate_send_message(
-                    name, to, content
-                ),
-                "submit_plan": lambda plan: self._teammate_submit_plan(name, plan),
-                "list_tasks": _list_tasks,
-                "claim_task": lambda task_id: _claim_task(task_id),
-                "complete_task": lambda task_id: _complete_task(task_id),
-            }
+            tools = file_tools(self.process_manager, current_cwd, background=False)
+            tools.register(spec.SEND, lambda to, content: self._teammate_send_message(name, to, content))
+            tools.register(spec.SUBMIT_PLAN, lambda plan: self._teammate_submit_plan(name, plan))
+            register_task_tools(tools, self.task_store, name)
+            handlers = tools.handlers
 
             should_stop = False
             while not should_stop:
@@ -603,13 +481,13 @@ class TeamManager:
                     self.active_teammates[name] = "working"
 
                 try:
-                    response = self.provider.complete(
+                    response = self.session.provider.complete(
                         LLMRequest(
-                            model=self.model,
+                            model=self.session.model,
                             system=system,
                             messages=messages,
-                            tools=sub_tools,
-                            max_tokens=8000,
+                            tools=tools.definitions,
+                            max_tokens=self.max_tokens,
                         )
                     )
                 except Exception as exc:
@@ -621,12 +499,7 @@ class TeamManager:
                 messages.append(response.to_assistant_message())
                 if response.has_tool_use:
                     results = [
-                        ToolResultBlock(
-                            tool_use_id=block.id,
-                            content=self._run_teammate_tool(
-                                name, block, sub_handlers
-                            ),
-                        )
+                        self._run_teammate_tool(name, block, handlers)
                         for block in response.tool_uses
                     ]
                     messages.append(Message.user(results))

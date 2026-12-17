@@ -4,22 +4,19 @@ from __future__ import annotations
 
 import json
 from collections import deque
-from typing import Callable
 
 from .base import LLMProvider
 from .types import LLMRequest, LLMResponse, TextBlock, Usage
 
 
 class MockLLMProvider(LLMProvider):
+    """离线回复，按顺序消费预设结果并记录收到的请求。"""
+
     name = "mock"
 
-    def __init__(
-        self,
-        responses: list[LLMResponse | Exception] | None = None,
-        responder: Callable[[LLMRequest], LLMResponse] | None = None,
-    ):
+    def __init__(self, responses: list[LLMResponse | Exception] | None = None):
+        """没有预设结果时按请求类型生成默认回复。"""
         self._queue: deque[LLMResponse | Exception] = deque(responses or [])
-        self._responder = responder
         self.requests: list[LLMRequest] = []
 
     def push(self, item: LLMResponse | Exception) -> None:
@@ -32,8 +29,6 @@ class MockLLMProvider(LLMProvider):
             if isinstance(nxt, Exception):
                 raise nxt
             return nxt
-        if self._responder is not None:
-            return self._responder(request)
 
         last_text = request.messages[-1].text() if request.messages else ""
         if request.json_schema is not None:
